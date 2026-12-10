@@ -686,8 +686,11 @@ def get_sheet_summary() -> str:
 
 
 def parse_lookup_command(text: str) -> str | None:
-    """解析單純輸入編號的查詢指令，例如 'B160' 或 '查 B160'。"""
-    m = re.match(r"^(?:查|查詢)?\s*([A-Za-z]+\d+[A-Za-z0-9_-]*)$", text.strip())
+    """解析單純輸入編號的查詢指令，例如 'B160'、'查 B160' 或 'B160 多少錢'。"""
+    m = re.match(
+        r"^(?:查|查詢)?\s*([A-Za-z]+\d+[A-Za-z0-9_-]*)(?:\s*(?:多少錢?|價格|價錢|[?？]))?$",
+        text.strip(),
+    )
     return m.group(1).upper() if m else None
 
 
@@ -838,9 +841,43 @@ def callback():
 
 @handler.add(MessageEvent, message=TextMessageContent)
 def handle_text(event: MessageEvent):
-    user_id = event.source.user_id
+    source_type = getattr(event.source, "type", "user")
+    is_group = source_type in ("group", "room")
+    user_id = (
+        getattr(event.source, "user_id", None)
+        or getattr(event.source, "group_id", None)
+        or getattr(event.source, "room_id", "unknown")
+    )
     text = event.message.text.strip()
     now = time.time()
+
+    if is_group:
+        lookup_code = parse_lookup_command(text)
+        if not lookup_code:
+            return
+        result_txt = lookup_sheet_item(lookup_code)
+        if not result_txt:
+            with ApiClient(configuration) as api_client:
+                MessagingApi(api_client).reply_message(
+                    ReplyMessageRequest(
+                        reply_token=event.reply_token,
+                        messages=[TextMessage(text=f"找不到編號 {lookup_code} 的資料喔！")],
+                    )
+                )
+            return
+        messages = []
+        labeled_fname = get_labeled_image_filename(lookup_code)
+        if labeled_fname and BASE_URL:
+            img_url = f"{BASE_URL}/images/{labeled_fname}"
+            messages.append(
+                ImageMessage(original_content_url=img_url, preview_image_url=img_url)
+            )
+        messages.append(TextMessage(text=result_txt))
+        with ApiClient(configuration) as api_client:
+            MessagingApi(api_client).reply_message(
+                ReplyMessageRequest(reply_token=event.reply_token, messages=messages)
+            )
+        return
 
     with get_user_lock(user_id):
         # 1. 今日／本週／本月已售出統整
@@ -1044,7 +1081,9 @@ def handle_text(event: MessageEvent):
 
 @handler.add(MessageEvent, message=ImageMessageContent)
 def handle_image(event: MessageEvent):
-    user_id = event.source.user_id
+    if getattr(event.source, "type", "user") in ("group", "room"):
+        return
+    user_id = getattr(event.source, "user_id", "unknown")
     now = time.time()
 
     with ApiClient(configuration) as api_client:
