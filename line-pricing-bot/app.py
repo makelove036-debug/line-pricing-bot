@@ -16,14 +16,22 @@ from linebot.v3 import WebhookHandler
 from linebot.v3.exceptions import InvalidSignatureError
 from linebot.v3.messaging import (
     ApiClient,
+    ConfirmTemplate,
     Configuration,
     ImageMessage,
     MessagingApi,
     MessagingApiBlob,
+    PostbackAction,
     ReplyMessageRequest,
+    TemplateMessage,
     TextMessage,
 )
-from linebot.v3.webhooks import ImageMessageContent, MessageEvent, TextMessageContent
+from linebot.v3.webhooks import (
+    ImageMessageContent,
+    MessageEvent,
+    PostbackEvent,
+    TextMessageContent,
+)
 from PIL import Image, ImageDraw, ImageFont
 
 app = Flask(__name__)
@@ -67,6 +75,82 @@ def get_user_lock(user_id: str) -> threading.Lock:
         if user_id not in USER_LOCKS:
             USER_LOCKS[user_id] = threading.Lock()
         return USER_LOCKS[user_id]
+
+ADMIN_USER_ID_CACHE = os.environ.get("ADMIN_USER_ID", "").strip()
+ADMIN_FILE = Path("storage/admin_id.txt")
+
+
+def get_admin_user_id() -> str:
+    """取得管理員 LINE user_id（依序檢查記憶體、本機檔案、Google Drive）。"""
+    global ADMIN_USER_ID_CACHE
+    if ADMIN_USER_ID_CACHE:
+        return ADMIN_USER_ID_CACHE
+    if ADMIN_FILE.exists():
+        uid = ADMIN_FILE.read_text(encoding="utf-8").strip()
+        if uid:
+            ADMIN_USER_ID_CACHE = uid
+            return uid
+    if DRIVE_FOLDER_ID:
+        try:
+            creds = get_google_credentials()
+            authed = AuthorizedSession(creds)
+            q = f"name='_bot_admin.json' and '{DRIVE_FOLDER_ID}' in parents and trashed=false"
+            resp = authed.get(
+                "https://www.googleapis.com/drive/v3/files",
+                params={"q": q, "fields": "files(id)", "pageSize": 1},
+                timeout=10,
+            )
+            if resp.status_code < 400:
+                files = resp.json().get("files", [])
+                if files:
+                    dl = authed.get(
+                        f"https://www.googleapis.com/drive/v3/files/{files[0]['id']}?alt=media",
+                        timeout=10,
+                    )
+                    if dl.status_code < 400:
+                        uid = dl.json().get("admin_user_id", "").strip()
+                        if uid:
+                            ADMIN_USER_ID_CACHE = uid
+                            ADMIN_FILE.parent.mkdir(parents=True, exist_ok=True)
+                            ADMIN_FILE.write_text(uid, encoding="utf-8")
+                            return uid
+        except Exception:
+            pass
+    return ""
+
+
+def save_admin_user_id(user_id: str) -> None:
+    """儲存管理員 LINE user_id（本機 + Google Drive，重啟不遺失）。"""
+    global ADMIN_USER_ID_CACHE
+    if not user_id or user_id == ADMIN_USER_ID_CACHE:
+        return
+    ADMIN_USER_ID_CACHE = user_id
+    ADMIN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    ADMIN_FILE.write_text(user_id, encoding="utf-8")
+    if DRIVE_FOLDER_ID:
+        try:
+            tmp_json = ADMIN_FILE.parent / "_bot_admin.json"
+            tmp_json.write_text(json.dumps({"admin_user_id": user_id}), encoding="utf-8")
+            creds = get_google_credentials()
+            authed = AuthorizedSession(creds)
+            q = f"name='_bot_admin.json' and '{DRIVE_FOLDER_ID}' in parents and trashed=false"
+            resp = authed.get(
+                "https://www.googleapis.com/drive/v3/files",
+                params={"q": q, "fields": "files(id)", "pageSize": 1},
+                timeout=10,
+            )
+            if resp.status_code < 400 and resp.json().get("files"):
+                fid = resp.json()["files"][0]["id"]
+                authed.patch(
+                    f"https://www.googleapis.com/upload/drive/v3/files/{fid}?uploadType=media",
+                    headers={"Content-Type": "application/json"},
+                    data=tmp_json.read_bytes(),
+                    timeout=10,
+                )
+            else:
+                upload_to_drive(tmp_json, "_bot_admin.json", DRIVE_FOLDER_ID)
+        except Exception:
+            pass
 
 
 def get_google_credentials() -> Credentials:
@@ -519,6 +603,25 @@ def lookup_sheet_item(code: str) -> str | None:
     return None
 
 
+def lookup_sheet_item_group(code: str) -> str | None:
+    """群組專用極簡查詢：只回傳編號與定價（若已售出則加註）。"""
+    ws = get_gspread_worksheet()
+    code_upper = code.strip().upper()
+    rows = ws.get_all_values()
+    for r in rows[1:]:
+        if not r or not str(r[0]).strip():
+            continue
+        if str(r[0]).strip().upper() == code_upper:
+            s_price = re.sub(r"[^\d]", "", r[3]) if len(r) > 3 else ""
+            f_price = re.sub(r"[^\d]", "", r[4]) if len(r) > 4 else ""
+            status = r[6].strip() if len(r) > 6 else ""
+            val = int(f_price) if f_price else (int(s_price) if s_price else 0)
+            price_str = f"NT${val:,}" if val > 0 else "尚未定價"
+            sold_tag = "（已售出）" if status == "已售出" else ""
+            return f"編號：{code_upper}{sold_tag}\n定價：{price_str}"
+    return None
+
+
 def get_sold_summary_by_period(mode: str) -> str:
     """統整今日、本週（近7天）或本月已售出車輛清單。mode: 'today'|'week'|'month'|'all'"""
     ws = get_gspread_worksheet()
@@ -694,6 +797,20 @@ def parse_lookup_command(text: str) -> str | None:
     return m.group(1).upper() if m else None
 
 
+def parse_collect_command(text: str) -> tuple[str, int] | None:
+    """解析群組收款回報指令，例如 'B160 收款 2500'、'B160 收款2500' 或 '收款 B160 2500'。"""
+    cleaned = text.strip()
+    patterns = [
+        r"^([A-Za-z0-9_-]{1,12})\s*收款\s*(?:NT\$|\$)?\s*([\d,]{2,9})\s*元?$",
+        r"^收款\s*([A-Za-z0-9_-]{1,12})\s+(?:NT\$|\$)?\s*([\d,]{2,9})\s*元?$",
+    ]
+    for pat in patterns:
+        m = re.match(pat, cleaned, flags=re.IGNORECASE)
+        if m:
+            return m.group(1).upper(), int(m.group(2).replace(",", ""))
+    return None
+
+
 def parse_item_meta(text: str) -> tuple[str, str]:
     """解析 'A01 折疊腳踏車' 或 'B160二手...' 格式，回傳 (編號, 品名)。"""
     cleaned = text.strip()
@@ -852,10 +969,40 @@ def handle_text(event: MessageEvent):
     now = time.time()
 
     if is_group:
+        collect_cmd = parse_collect_command(text)
+        if collect_cmd:
+            code, amount = collect_cmd
+            item_check = lookup_sheet_item_group(code)
+            if not item_check:
+                with ApiClient(configuration) as api_client:
+                    MessagingApi(api_client).reply_message(
+                        ReplyMessageRequest(
+                            reply_token=event.reply_token,
+                            messages=[TextMessage(text=f"找不到編號 {code} 的資料喔！")],
+                        )
+                    )
+                return
+
+            confirm_msg = TemplateMessage(
+                alt_text=f"收到 {code} 收款 NT${amount:,} 回報，請管理員確認是否同意",
+                template=ConfirmTemplate(
+                    text=f"📩 收到收款回報\n編號：{code}\n金額：NT${amount:,}\n請管理員確認是否同意登記售出？",
+                    actions=[
+                        PostbackAction(label="同意", data=f"sale_approve:{code}:{amount}"),
+                        PostbackAction(label="不同意", data=f"sale_reject:{code}:{amount}"),
+                    ],
+                ),
+            )
+            with ApiClient(configuration) as api_client:
+                MessagingApi(api_client).reply_message(
+                    ReplyMessageRequest(reply_token=event.reply_token, messages=[confirm_msg])
+                )
+            return
+
         lookup_code = parse_lookup_command(text)
         if not lookup_code:
             return
-        result_txt = lookup_sheet_item(lookup_code)
+        result_txt = lookup_sheet_item_group(lookup_code)
         if not result_txt:
             with ApiClient(configuration) as api_client:
                 MessagingApi(api_client).reply_message(
@@ -878,6 +1025,19 @@ def handle_text(event: MessageEvent):
                 ReplyMessageRequest(reply_token=event.reply_token, messages=messages)
             )
         return
+
+    # 私訊機器人時自動綁定管理員權限（或手動傳「綁定管理員」更新）
+    if text == "綁定管理員" or not get_admin_user_id():
+        save_admin_user_id(user_id)
+        if text == "綁定管理員":
+            with ApiClient(configuration) as api_client:
+                MessagingApi(api_client).reply_message(
+                    ReplyMessageRequest(
+                        reply_token=event.reply_token,
+                        messages=[TextMessage(text="✅ 已將你綁定為群組收款審核管理員！")],
+                    )
+                )
+            return
 
     with get_user_lock(user_id):
         # 1. 今日／本週／本月已售出統整
@@ -1149,6 +1309,49 @@ def handle_image(event: MessageEvent):
                     ],
                 )
             )
+
+
+@handler.add(PostbackEvent)
+def handle_postback(event: PostbackEvent):
+    data = event.postback.data or ""
+    if not (data.startswith("sale_approve:") or data.startswith("sale_reject:")):
+        return
+
+    clicker_id = getattr(event.source, "user_id", None)
+    admin_id = get_admin_user_id()
+    if not admin_id or clicker_id != admin_id:
+        with ApiClient(configuration) as api_client:
+            MessagingApi(api_client).reply_message(
+                ReplyMessageRequest(
+                    reply_token=event.reply_token,
+                    messages=[
+                        TextMessage(
+                            text="⛔ 只有管理員本人可以點「同意」或「不同意」喔！（若尚未綁定，請管理員先私訊機器人傳「綁定管理員」）"
+                        )
+                    ],
+                )
+            )
+        return
+
+    parts = data.split(":")
+    if len(parts) != 3:
+        return
+    action, code, amount_str = parts
+    amount = int(amount_str)
+
+    if action == "sale_approve":
+        found, item_name, today_str, _ = mark_sheet_sold(code, amount)
+        if found:
+            reply_txt = f"✅ 管理員已同意！\n編號 {code}（{item_name}）已登記為「已售出」，實際收款 NT${amount:,}（{today_str}）。"
+        else:
+            reply_txt = f"找不到編號 {code}，無法登記售出喔！"
+    else:
+        reply_txt = f"❌ 管理員不同意編號 {code}（NT${amount:,}）的收款登記，請重新確認。"
+
+    with ApiClient(configuration) as api_client:
+        MessagingApi(api_client).reply_message(
+            ReplyMessageRequest(reply_token=event.reply_token, messages=[TextMessage(text=reply_txt)])
+        )
 
 
 if __name__ == "__main__":
