@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -52,8 +53,20 @@ configuration = Configuration(access_token=CHANNEL_ACCESS_TOKEN)
 handler = WebhookHandler(CHANNEL_SECRET)
 gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
+# 暫存每位使用者目前的車輛工作階段（TTL 10 分鐘，支援一車傳多張照片）
 PENDING_STATE: dict[str, dict] = {}
-STATE_TTL_SECONDS = 300
+STATE_TTL_SECONDS = 600
+
+# 確保同一位使用者一次傳多張照片時依序處理，不會重複建立資料夾
+_GLOBAL_LOCK = threading.Lock()
+USER_LOCKS: dict[str, threading.Lock] = {}
+
+
+def get_user_lock(user_id: str) -> threading.Lock:
+    with _GLOBAL_LOCK:
+        if user_id not in USER_LOCKS:
+            USER_LOCKS[user_id] = threading.Lock()
+        return USER_LOCKS[user_id]
 
 
 def get_google_credentials() -> Credentials:
@@ -76,16 +89,76 @@ def get_gspread_worksheet():
     return sh.worksheet(SHEET_NAME)
 
 
-def upload_to_drive(file_path: Path, drive_filename: str) -> str | None:
-    """上傳圖片至 Google Drive 相簿資料夾，回傳可檢視連結。"""
+def get_or_create_vehicle_folder(code: str, create_if_missing: bool = True) -> tuple[str, str]:
+    """在相簿底檔資料夾內，取得或建立該車輛編號專屬子資料夾，回傳 (folder_id, folder_url)。"""
     if not DRIVE_FOLDER_ID:
+        return "", ""
+    creds = get_google_credentials()
+    authed = AuthorizedSession(creds)
+    code_upper = code.strip().upper()
+
+    q = (
+        f"name='{code_upper}' and '{DRIVE_FOLDER_ID}' in parents "
+        f"and mimeType='application/vnd.google-apps.folder' and trashed=false"
+    )
+    resp = authed.get(
+        "https://www.googleapis.com/drive/v3/files",
+        params={"q": q, "fields": "files(id,webViewLink)", "pageSize": 1},
+        timeout=15,
+    )
+    if resp.status_code < 400:
+        files = resp.json().get("files", [])
+        if files:
+            fid = files[0]["id"]
+            furl = files[0].get("webViewLink") or f"https://drive.google.com/drive/folders/{fid}"
+            return fid, furl
+
+    if not create_if_missing:
+        return "", ""
+
+    create_resp = authed.post(
+        "https://www.googleapis.com/drive/v3/files?fields=id,webViewLink",
+        json={
+            "name": code_upper,
+            "mimeType": "application/vnd.google-apps.folder",
+            "parents": [DRIVE_FOLDER_ID],
+        },
+        timeout=15,
+    )
+    if create_resp.status_code >= 400:
+        return DRIVE_FOLDER_ID, f"https://drive.google.com/drive/folders/{DRIVE_FOLDER_ID}"
+    data = create_resp.json()
+    fid = data.get("id", DRIVE_FOLDER_ID)
+    furl = data.get("webViewLink") or f"https://drive.google.com/drive/folders/{fid}"
+    return fid, furl
+
+
+def trash_vehicle_folder(code: str) -> bool:
+    """將指定編號的雲端相簿子資料夾移至垃圾桶（安全刪除）。"""
+    folder_id, _ = get_or_create_vehicle_folder(code, create_if_missing=False)
+    if not folder_id or folder_id == DRIVE_FOLDER_ID:
+        return False
+    creds = get_google_credentials()
+    authed = AuthorizedSession(creds)
+    resp = authed.patch(
+        f"https://www.googleapis.com/drive/v3/files/{folder_id}",
+        json={"trashed": True},
+        timeout=15,
+    )
+    return resp.status_code < 400
+
+
+def upload_to_drive(file_path: Path, drive_filename: str, parent_folder_id: str | None = None) -> str | None:
+    """上傳圖片至 Google Drive 指定資料夾，回傳可檢視連結。"""
+    target_parent = parent_folder_id or DRIVE_FOLDER_ID
+    if not target_parent:
         return None
     creds = get_google_credentials()
     authed = AuthorizedSession(creds)
 
     metadata = {
         "name": drive_filename,
-        "parents": [DRIVE_FOLDER_ID],
+        "parents": [target_parent],
     }
     boundary = "----LineBotBoundary7MA4YWxkTrZu0gW"
     meta_bytes = json.dumps(metadata, ensure_ascii=False).encode("utf-8")
@@ -115,31 +188,73 @@ def upload_to_drive(file_path: Path, drive_filename: str) -> str | None:
 
 
 def download_original_from_drive(code: str, dest_path: Path) -> bool:
-    """若雲端休眠清除本機暫存，嘗試從 Google Drive 相簿抓回原圖。"""
+    """若雲端休眠清除本機暫存，從 Google Drive 該車專屬資料夾抓回第 1 張原圖。"""
     if not DRIVE_FOLDER_ID:
         return False
     creds = get_google_credentials()
     authed = AuthorizedSession(creds)
-    q = f"name='{code.upper()}_原圖.jpg' and '{DRIVE_FOLDER_ID}' in parents and trashed=false"
+    code_upper = code.strip().upper()
+    folder_id, _ = get_or_create_vehicle_folder(code_upper, create_if_missing=False)
+    if not folder_id:
+        return False
+
+    for fname in (f"{code_upper}_原圖_1.jpg", f"{code_upper}_原圖.jpg"):
+        q = f"name='{fname}' and '{folder_id}' in parents and trashed=false"
+        resp = authed.get(
+            "https://www.googleapis.com/drive/v3/files",
+            params={"q": q, "fields": "files(id,name)", "orderBy": "createdTime desc", "pageSize": 1},
+            timeout=15,
+        )
+        if resp.status_code < 400:
+            files = resp.json().get("files", [])
+            if files:
+                file_id = files[0]["id"]
+                dl = authed.get(
+                    f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media",
+                    timeout=30,
+                )
+                if dl.status_code < 400:
+                    dest_path.write_bytes(dl.content)
+                    return True
+    return False
+
+
+def get_labeled_image_filename(code: str) -> str | None:
+    """取得該編號最新『已標價』的圖片檔名（本機找不到時自動從 Google Drive 抓回）。"""
+    code_upper = code.strip().upper()
+    local_matches = sorted(
+        LABELED_DIR.glob(f"{code_upper}_*.jpg"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if local_matches:
+        return local_matches[0].name
+
+    # 從 Google Drive 該車資料夾找最新的標價圖
+    folder_id, _ = get_or_create_vehicle_folder(code_upper, create_if_missing=False)
+    if not folder_id:
+        return None
+    creds = get_google_credentials()
+    authed = AuthorizedSession(creds)
+    q = f"name contains '{code_upper}_標價_' and '{folder_id}' in parents and trashed=false"
     resp = authed.get(
         "https://www.googleapis.com/drive/v3/files",
         params={"q": q, "fields": "files(id,name)", "orderBy": "createdTime desc", "pageSize": 1},
         timeout=15,
     )
-    if resp.status_code >= 400:
-        return False
-    files = resp.json().get("files", [])
-    if not files:
-        return False
-    file_id = files[0]["id"]
-    dl = authed.get(
-        f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media",
-        timeout=30,
-    )
-    if dl.status_code >= 400:
-        return False
-    dest_path.write_bytes(dl.content)
-    return True
+    if resp.status_code < 400:
+        files = resp.json().get("files", [])
+        if files:
+            file_id = files[0]["id"]
+            dl = authed.get(
+                f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media",
+                timeout=30,
+            )
+            if dl.status_code < 400:
+                fname = f"{code_upper}_{int(time.time())}.jpg"
+                (LABELED_DIR / fname).write_bytes(dl.content)
+                return fname
+    return None
 
 
 def estimate_secondhand_price(image_bytes: bytes, code: str, item_name: str) -> dict:
@@ -273,7 +388,7 @@ def upsert_sheet_item(
     note: str,
     photo_link: str = "",
 ) -> str:
-    """新增或更新 Google 試算表中的商品資料（含售出日期與照片連結欄位）。"""
+    """新增或更新 Google 試算表中的商品資料（含售出日期與相簿連結欄位）。"""
     ws = get_gspread_worksheet()
     code_upper = code.strip().upper()
     col_a = ws.col_values(1)
@@ -314,13 +429,14 @@ def upsert_sheet_item(
         note,
         "",
         photo_link,
+        "",
     ]
     ws.insert_row(row_values, index=insert_at, value_input_option="USER_ENTERED")
     return f"已新增至第 {insert_at} 列"
 
 
 def update_sheet_price(code: str, new_price: int, photo_link: str = "") -> tuple[bool, str]:
-    """依商品編號更新最終定價、狀態與照片連結。"""
+    """依商品編號更新最終定價、狀態與相簿連結。"""
     ws = get_gspread_worksheet()
     code_upper = code.strip().upper()
     col_a = ws.col_values(1)
@@ -338,8 +454,8 @@ def update_sheet_price(code: str, new_price: int, photo_link: str = "") -> tuple
     return False, ""
 
 
-def mark_sheet_sold(code: str) -> tuple[bool, str, str]:
-    """將商品標記為已售出，並填入台灣今日日期。"""
+def mark_sheet_sold(code: str, actual_price: int | None = None) -> tuple[bool, str, str, int | None]:
+    """將商品標記為已售出，填入台灣今日日期與實際售出價格（K欄）。"""
     ws = get_gspread_worksheet()
     code_upper = code.strip().upper()
     col_a = ws.col_values(1)
@@ -352,18 +468,69 @@ def mark_sheet_sold(code: str) -> tuple[bool, str, str]:
             item_name = ws.cell(idx, 2).value or code_upper
             ws.update_cell(idx, 7, "已售出")
             ws.update_cell(idx, 9, today_str)
-            return True, item_name, today_str
-    return False, "", today_str
+            if actual_price is not None:
+                if not (ws.cell(1, 11).value or "").strip():
+                    ws.update_cell(1, 11, "實際售出價")
+                ws.update_cell(idx, 11, actual_price)
+                recorded_price = actual_price
+            else:
+                f_raw = re.sub(r"[^\d]", "", ws.cell(idx, 5).value or "")
+                s_raw = re.sub(r"[^\d]", "", ws.cell(idx, 4).value or "")
+                recorded_price = int(f_raw) if f_raw else (int(s_raw) if s_raw else None)
+            return True, item_name, today_str, recorded_price
+    return False, "", today_str, None
 
 
-def get_today_sold_summary() -> str:
-    """統整今日已售出車輛／商品清單，方便到臉書下架。"""
+def lookup_sheet_item(code: str) -> str | None:
+    """依商品編號查詢試算表內的品名、價格、狀態與相簿連結。"""
+    ws = get_gspread_worksheet()
+    code_upper = code.strip().upper()
+    rows = ws.get_all_values()
+    for idx, r in enumerate(rows[1:], start=2):
+        if not r or not str(r[0]).strip():
+            continue
+        if str(r[0]).strip().upper() == code_upper:
+            name = r[1].strip() if len(r) > 1 else ""
+            condition = r[2].strip() if len(r) > 2 else ""
+            s_price = r[3].strip() if len(r) > 3 else ""
+            f_price = r[4].strip() if len(r) > 4 else ""
+            status = r[6].strip() if len(r) > 6 else ""
+            note = r[7].strip() if len(r) > 7 else ""
+            sold_date = r[8].strip() if len(r) > 8 else ""
+            photo_link = r[9].strip() if len(r) > 9 else ""
+            actual_price = r[10].strip() if len(r) > 10 else ""
+            lines = [
+                f"🔍 {code_upper} 商品與價格",
+                f"品名：{name}",
+                f"最終定價：{f_price or '尚未定價'}",
+                f"建議售價：{s_price or '未填'}",
+                f"成色：{condition or '未填'}",
+                f"上架狀態：{status or '未填'}",
+            ]
+            if actual_price:
+                lines.append(f"實際售出價：{actual_price}")
+            if sold_date:
+                lines.append(f"售出日期：{sold_date}")
+            if note:
+                lines.append(f"備註：{note}")
+            if photo_link:
+                lines.append(f"完整相簿：{photo_link}")
+            return "\n".join(lines)
+    return None
+
+
+def get_sold_summary_by_period(mode: str) -> str:
+    """統整今日、本週（近7天）或本月已售出車輛清單。mode: 'today'|'week'|'month'|'all'"""
     ws = get_gspread_worksheet()
     rows = ws.get_all_values()
-    today_str = datetime.now(TZ_TW).strftime("%Y-%m-%d")
+    now_tw = datetime.now(TZ_TW)
+    today_str = now_tw.strftime("%Y-%m-%d")
+    month_prefix = now_tw.strftime("%Y-%m")
+    week_ago = (now_tw - timedelta(days=6)).date()
 
     sold_items = []
-    total_amount = 0
+    total_actual = 0
+    total_listed = 0
 
     for idx, r in enumerate(rows[1:], start=2):
         if not r or not str(r[0]).strip():
@@ -371,28 +538,107 @@ def get_today_sold_summary() -> str:
         if idx == len(rows) and str(r[0]).strip().isdigit():
             continue
         status = r[6].strip() if len(r) > 6 else ""
+        if status != "已售出":
+            continue
         sold_date = r[8].strip() if len(r) > 8 else ""
-        if status == "已售出" and sold_date == today_str:
-            code = r[0].strip()
-            name = r[1].strip() if len(r) > 1 else ""
-            f_price = re.sub(r"[^\d]", "", r[4]) if len(r) > 4 else ""
-            s_price = re.sub(r"[^\d]", "", r[3]) if len(r) > 3 else ""
-            val = int(f_price) if f_price else (int(s_price) if s_price else 0)
-            total_amount += val
-            sold_items.append(f"• {code}｜{name}｜NT${val:,}")
+
+        match_period = False
+        if mode == "today":
+            match_period = sold_date == today_str
+        elif mode == "month":
+            match_period = sold_date.startswith(month_prefix)
+        elif mode == "week":
+            try:
+                d = datetime.strptime(sold_date, "%Y-%m-%d").date()
+                match_period = d >= week_ago
+            except ValueError:
+                match_period = False
+        elif mode == "all":
+            match_period = True
+
+        if not match_period:
+            continue
+
+        code = r[0].strip()
+        name = r[1].strip() if len(r) > 1 else ""
+        s_price = re.sub(r"[^\d]", "", r[3]) if len(r) > 3 else ""
+        f_price = re.sub(r"[^\d]", "", r[4]) if len(r) > 4 else ""
+        a_price = re.sub(r"[^\d]", "", r[10]) if len(r) > 10 else ""
+
+        listed_val = int(f_price) if f_price else (int(s_price) if s_price else 0)
+        actual_val = int(a_price) if a_price else listed_val
+        total_actual += actual_val
+        total_listed += listed_val
+
+        date_tag = f"（{sold_date}）" if sold_date and mode != "today" else ""
+        if a_price and listed_val > 0 and actual_val != listed_val:
+            price_str = f"實售 NT${actual_val:,}（原定價 NT${listed_val:,}）"
+        else:
+            price_str = f"NT${actual_val:,}"
+        sold_items.append(f"• {code}｜{name}｜{price_str}{date_tag}")
+
+    title_map = {
+        "today": f"今日（{today_str}）臉書下架清單",
+        "week": "近 7 天已售出統整",
+        "month": f"本月（{month_prefix}）已售出統整",
+        "all": "所有已售出車輛清單",
+    }
+    title = title_map[mode]
 
     if not sold_items:
-        return (
-            f"📅 今日（{today_str}）目前還沒有標記「已售出」的商品喔！\n"
-            f"💡 若剛賣出，可傳「A01 已售出」來記錄。"
-        )
+        return f"📅 {title}：目前沒有符合的已售出商品喔！"
 
     listing = "\n".join(sold_items)
+    listed_note = (
+        f"\n（原定價總計：NT${total_listed:,}）"
+        if total_listed > 0 and total_listed != total_actual
+        else ""
+    )
+    footer = (
+        "\n\n請記得至 Facebook Marketplace 與粉專將以上品項下架！"
+        if mode == "today"
+        else "\n\n💡 若要統一清掉這些已售出紀錄與雲端相簿，請傳「清理已售出」。"
+    )
     return (
-        f"🧹 今日（{today_str}）臉書下架清單\n"
-        f"共售出 {len(sold_items)} 件｜總金額 NT${total_amount:,}\n\n"
-        f"{listing}\n\n"
-        f"請記得至 Facebook Marketplace 與粉專將以上品項下架！"
+        f"🧹 {title}\n"
+        f"共售出 {len(sold_items)} 台｜實際售出總金額：NT${total_actual:,}{listed_note}\n\n"
+        f"{listing}{footer}"
+    )
+
+
+def delete_all_sold_items() -> str:
+    """刪除試算表中所有「已售出」的列，並將對應雲端相簿資料夾移至垃圾桶。"""
+    ws = get_gspread_worksheet()
+    rows = ws.get_all_values()
+
+    sold_rows = []  # (row_index, code, name)
+    for idx, r in enumerate(rows[1:], start=2):
+        if not r or not str(r[0]).strip():
+            continue
+        if idx == len(rows) and str(r[0]).strip().isdigit():
+            continue
+        status = r[6].strip() if len(r) > 6 else ""
+        if status == "已售出":
+            code = r[0].strip().upper()
+            name = r[1].strip() if len(r) > 1 else ""
+            sold_rows.append((idx, code, name))
+
+    if not sold_rows:
+        return "目前試算表裡沒有狀態為「已售出」的資料喔！"
+
+    deleted_names = []
+    # 由下往上刪除試算表列，避免列號位移
+    for row_idx, code, name in reversed(sold_rows):
+        ws.delete_rows(row_idx)
+        trash_vehicle_folder(code)
+        deleted_names.append(f"• {code}（{name}）")
+
+    deleted_names.reverse()
+    summary = "\n".join(deleted_names)
+    return (
+        f"🗑️ 已清理 {len(sold_rows)} 筆已售出商品！\n"
+        f"（試算表紀錄已刪除，雲端相簿資料夾已安全移至垃圾桶）\n\n"
+        f"{summary}"
     )
 
 
@@ -439,6 +685,12 @@ def get_sheet_summary() -> str:
     )
 
 
+def parse_lookup_command(text: str) -> str | None:
+    """解析單純輸入編號的查詢指令，例如 'B160' 或 '查 B160'。"""
+    m = re.match(r"^(?:查|查詢)?\s*([A-Za-z]+\d+[A-Za-z0-9_-]*)$", text.strip())
+    return m.group(1).upper() if m else None
+
+
 def parse_item_meta(text: str) -> tuple[str, str]:
     """解析 'A01 折疊腳踏車' 或 'B160二手...' 格式，回傳 (編號, 品名)。"""
     cleaned = text.strip()
@@ -466,22 +718,34 @@ def parse_price_update(text: str) -> tuple[str, int] | None:
     return None
 
 
-def parse_sold_command(text: str) -> str | None:
-    """解析已售出指令，例如 'A01 已售出'、'已售出 A01'、'A01 售出'。"""
+def parse_sold_command(text: str) -> tuple[str, int | None] | None:
+    """解析已售出指令，支援帶實際成交價，例如 'B160 已售出 2500'、'已售出 B160 2500' 或 'B160 已售出'。"""
     cleaned = text.strip()
-    patterns = [
+    patterns_with_price = [
+        r"^([A-Za-z0-9_-]{1,12})\s*(?:已售出|售出|賣出了|賣掉)\s*(?:NT\$|\$)?\s*([\d,]{2,9})\s*元?$",
+        r"^(?:已售出|售出)\s*([A-Za-z0-9_-]{1,12})\s+(?:NT\$|\$)?\s*([\d,]{2,9})\s*元?$",
+    ]
+    for pat in patterns_with_price:
+        m = re.match(pat, cleaned, flags=re.IGNORECASE)
+        if m:
+            price_num = int(m.group(2).replace(",", ""))
+            return m.group(1).upper(), price_num
+
+    patterns_no_price = [
         r"^([A-Za-z0-9_-]{1,12})\s*(?:已售出|售出|賣出了|賣掉)$",
         r"^(?:已售出|售出)\s*([A-Za-z0-9_-]{1,12})$",
     ]
-    for pat in patterns:
+    for pat in patterns_no_price:
         m = re.match(pat, cleaned)
         if m:
-            return m.group(1).upper()
+            return m.group(1).upper(), None
     return None
 
 
-def process_and_reply(reply_token: str, image_path: Path, code: str, item_name: str):
-    """估價、壓字標價、存雲端相簿、寫入試算表並回覆 LINE 訊息。"""
+def process_first_photo_and_reply(
+    reply_token: str, image_path: Path, code: str, item_name: str
+) -> tuple[str, str]:
+    """第 1 張照片：估價、壓字標價、建立該車專屬相簿資料夾、寫入試算表並回覆 LINE 訊息。"""
     image_bytes = image_path.read_bytes()
     est = estimate_secondhand_price(image_bytes, code, item_name)
 
@@ -500,13 +764,14 @@ def process_and_reply(reply_token: str, image_path: Path, code: str, item_name: 
     labeled_path = LABELED_DIR / labeled_filename
     draw_price_tag(saved_orig, code_upper, suggested_price, labeled_path)
 
-    # 上傳原圖與標價圖至 Google Drive 相簿底檔
-    drive_link = ""
+    folder_id, folder_url = "", ""
     try:
-        upload_to_drive(saved_orig, f"{code_upper}_原圖.jpg")
-        drive_link = upload_to_drive(labeled_path, f"{code_upper}_標價_{suggested_price}.jpg") or ""
+        folder_id, folder_url = get_or_create_vehicle_folder(code_upper)
+        if folder_id:
+            upload_to_drive(saved_orig, f"{code_upper}_原圖_1.jpg", folder_id)
+            upload_to_drive(labeled_path, f"{code_upper}_標價_{suggested_price}.jpg", folder_id)
     except Exception:
-        drive_link = ""
+        folder_id, folder_url = "", ""
 
     sheet_msg = upsert_sheet_item(
         code=code_upper,
@@ -516,21 +781,20 @@ def process_and_reply(reply_token: str, image_path: Path, code: str, item_name: 
         final_price=suggested_price,
         status="待確認",
         note=note,
-        photo_link=drive_link,
+        photo_link=folder_url,
     )
 
-    album_hint = "\n📁 已同步存進雲端相簿底檔" if drive_link else ""
+    album_hint = f"\n📁 已建立 {code_upper} 雲端相簿並存檔" if folder_url else ""
     summary_text = (
-        f"✅ 已完成估價與標價（{sheet_msg}）{album_hint}\n"
+        f"✅ 已完成估價與第 1 張標價（{sheet_msg}）{album_hint}\n"
         f"編號：{code_upper}\n"
         f"品名：{final_name}\n"
         f"成色：{condition}\n"
         f"建議二手價：NT${suggested_price:,}\n"
         f"行情區間：NT${price_range}\n"
         f"備註：{note}\n\n"
-        f"💡 常用指令：\n"
-        f"• 改價：{code_upper} 改 1800\n"
-        f"• 標記售出：{code_upper} 已售出"
+        f"📸 還可繼續傳這台車的其他角度照片（10張以內），都會自動收進 {code_upper} 相簿！\n"
+        f"💡 改價：{code_upper} 改 1800｜售出：{code_upper} 已售出"
     )
 
     messages = []
@@ -548,11 +812,12 @@ def process_and_reply(reply_token: str, image_path: Path, code: str, item_name: 
         MessagingApi(api_client).reply_message(
             ReplyMessageRequest(reply_token=reply_token, messages=messages)
         )
+    return folder_id, folder_url
 
 
 @app.route("/", methods=["GET"])
 def health_check():
-    return "LINE 二手估價小助手（含雲端相簿與下架統整）運行中！", 200
+    return "LINE 二手估價小助手（支援一車多圖相簿、編號查圖與定期清理）運行中！", 200
 
 
 @app.route("/images/<filename>", methods=["GET"])
@@ -577,127 +842,204 @@ def handle_text(event: MessageEvent):
     text = event.message.text.strip()
     now = time.time()
 
-    # 1. 今日已售出／下架清單
-    if text in {"今日已售出", "今天已售出", "下架清單", "今日售出", "今天賣出"}:
-        summary = get_today_sold_summary()
-        with ApiClient(configuration) as api_client:
-            MessagingApi(api_client).reply_message(
-                ReplyMessageRequest(
-                    reply_token=event.reply_token,
-                    messages=[TextMessage(text=summary)],
-                )
-            )
-        return
-
-    # 2. 查詢全部清單
-    if text in {"清單", "列表", "統計", "查詢"}:
-        summary = get_sheet_summary()
-        with ApiClient(configuration) as api_client:
-            MessagingApi(api_client).reply_message(
-                ReplyMessageRequest(
-                    reply_token=event.reply_token,
-                    messages=[TextMessage(text=summary)],
-                )
-            )
-        return
-
-    # 3. 標記已售出指令
-    sold_code = parse_sold_command(text)
-    if sold_code:
-        found, item_name, today_str = mark_sheet_sold(sold_code)
-        if found:
-            reply_txt = (
-                f"🎉 已將 {sold_code}（{item_name}）標記為「已售出」（{today_str}）！\n"
-                f"打烊前傳「今日已售出」即可彙整今天要從臉書下架的清單。"
-            )
-        else:
-            reply_txt = f"找不到編號 {sold_code}，請確認試算表內是否有這個編號喔！"
-        with ApiClient(configuration) as api_client:
-            MessagingApi(api_client).reply_message(
-                ReplyMessageRequest(
-                    reply_token=event.reply_token,
-                    messages=[TextMessage(text=reply_txt)],
-                )
-            )
-        return
-
-    # 4. 改價錢指令
-    price_cmd = parse_price_update(text)
-    if price_cmd:
-        code, new_price = price_cmd
-        orig_path = UPLOAD_DIR / f"{code}.jpg"
-        if not orig_path.exists():
-            download_original_from_drive(code, orig_path)
-
-        new_drive_link = ""
-        messages = []
-        new_filename = f"{code}_{int(now)}.jpg"
-        labeled_path = LABELED_DIR / new_filename
-
-        if orig_path.exists():
-            draw_price_tag(orig_path, code, new_price, labeled_path)
-            try:
-                new_drive_link = upload_to_drive(labeled_path, f"{code}_標價_{new_price}.jpg") or ""
-            except Exception:
-                new_drive_link = ""
-
-        found, item_name = update_sheet_price(code, new_price, new_drive_link)
-        if not found:
-            reply_txt = f"找不到編號 {code}，請確認試算表內是否有這個編號喔！"
+    with get_user_lock(user_id):
+        # 1. 今日／本週／本月已售出統整
+        if text in {"今日已售出", "今天已售出", "下架清單", "今日售出", "今天賣出"}:
+            summary = get_sold_summary_by_period("today")
             with ApiClient(configuration) as api_client:
                 MessagingApi(api_client).reply_message(
-                    ReplyMessageRequest(
-                        reply_token=event.reply_token,
-                        messages=[TextMessage(text=reply_txt)],
-                    )
+                    ReplyMessageRequest(reply_token=event.reply_token, messages=[TextMessage(text=summary)])
                 )
             return
 
-        if orig_path.exists() and BASE_URL:
-            img_url = f"{BASE_URL}/images/{new_filename}"
-            messages.append(
-                ImageMessage(original_content_url=img_url, preview_image_url=img_url)
-            )
-            reply_txt = f"💰 已更新 {code}（{item_name}）的最終定價為 NT${new_price:,}，並重新產生標價圖與更新相簿！"
-        else:
-            reply_txt = f"💰 已更新試算表 {code}（{item_name}）為 NT${new_price:,}！"
-        messages.append(TextMessage(text=reply_txt))
-
-        with ApiClient(configuration) as api_client:
-            MessagingApi(api_client).reply_message(
-                ReplyMessageRequest(reply_token=event.reply_token, messages=messages)
-            )
-        return
-
-    # 5. 待補充編號品名的照片
-    state = PENDING_STATE.get(user_id)
-    if state and state.get("mode") == "wait_meta" and (now - state["ts"] < STATE_TTL_SECONDS):
-        code, item_name = parse_item_meta(text)
-        img_path = Path(state["image_path"])
-        PENDING_STATE.pop(user_id, None)
-        if img_path.exists():
-            process_and_reply(event.reply_token, img_path, code, item_name)
+        if text in {"本週已售出", "這週已售出", "本周已售出", "這周已售出", "週統整"}:
+            summary = get_sold_summary_by_period("week")
+            with ApiClient(configuration) as api_client:
+                MessagingApi(api_client).reply_message(
+                    ReplyMessageRequest(reply_token=event.reply_token, messages=[TextMessage(text=summary)])
+                )
             return
 
-    # 6. 收到「編號 品名」，進入等待照片模式
-    code, item_name = parse_item_meta(text)
-    PENDING_STATE[user_id] = {
-        "mode": "wait_image",
-        "code": code,
-        "name": item_name,
-        "ts": now,
-    }
-    with ApiClient(configuration) as api_client:
-        MessagingApi(api_client).reply_message(
-            ReplyMessageRequest(
-                reply_token=event.reply_token,
-                messages=[
-                    TextMessage(
-                        text=f"收到！編號：{code}｜品名：{item_name}\n請接著傳送商品照片給我 📸"
+        if text in {"本月已售出", "這個月已售出", "月統整"}:
+            summary = get_sold_summary_by_period("month")
+            with ApiClient(configuration) as api_client:
+                MessagingApi(api_client).reply_message(
+                    ReplyMessageRequest(reply_token=event.reply_token, messages=[TextMessage(text=summary)])
+                )
+            return
+
+        # 2. 清理／刪除已售出（兩段式防呆確認）
+        if text in {"清理已售出", "刪除已售出", "清空已售出"}:
+            preview = get_sold_summary_by_period("all")
+            if "目前沒有符合" in preview:
+                msg = preview
+            else:
+                msg = (
+                    f"{preview}\n\n"
+                    f"⚠️ 確認要把以上「已售出」車輛從試算表刪除、並將它們的雲端相簿移至垃圾桶嗎？\n"
+                    f"確認請回覆：「確認刪除已售出」"
+                )
+            with ApiClient(configuration) as api_client:
+                MessagingApi(api_client).reply_message(
+                    ReplyMessageRequest(reply_token=event.reply_token, messages=[TextMessage(text=msg)])
+                )
+            return
+
+        if text == "確認刪除已售出":
+            result = delete_all_sold_items()
+            with ApiClient(configuration) as api_client:
+                MessagingApi(api_client).reply_message(
+                    ReplyMessageRequest(reply_token=event.reply_token, messages=[TextMessage(text=result)])
+                )
+            return
+
+        # 3. 查詢全部清單
+        if text in {"清單", "列表", "統計", "查詢"}:
+            summary = get_sheet_summary()
+            with ApiClient(configuration) as api_client:
+                MessagingApi(api_client).reply_message(
+                    ReplyMessageRequest(reply_token=event.reply_token, messages=[TextMessage(text=summary)])
+                )
+            return
+
+        # 4. 標記已售出指令（支援帶實際售出價格）
+        sold_cmd = parse_sold_command(text)
+        if sold_cmd:
+            sold_code, actual_price = sold_cmd
+            found, item_name, today_str, recorded_price = mark_sheet_sold(sold_code, actual_price)
+            if found:
+                price_info = f"｜實際售出價：NT${recorded_price:,}" if recorded_price is not None else ""
+                reply_txt = (
+                    f"🎉 已將 {sold_code}（{item_name}）標記為「已售出」（{today_str}{price_info}）！\n"
+                    f"打烊前傳「今日已售出」可看下架清單，週／月底可傳「本週已售出」或「本月已售出」看總金額。"
+                )
+            else:
+                reply_txt = f"找不到編號 {sold_code}，請確認試算表內是否有這個編號喔！"
+            with ApiClient(configuration) as api_client:
+                MessagingApi(api_client).reply_message(
+                    ReplyMessageRequest(reply_token=event.reply_token, messages=[TextMessage(text=reply_txt)])
+                )
+            return
+
+        # 5. 改價錢指令
+        price_cmd = parse_price_update(text)
+        if price_cmd:
+            code, new_price = price_cmd
+            orig_path = UPLOAD_DIR / f"{code}.jpg"
+            if not orig_path.exists():
+                download_original_from_drive(code, orig_path)
+
+            folder_url = ""
+            messages = []
+            new_filename = f"{code}_{int(now)}.jpg"
+            labeled_path = LABELED_DIR / new_filename
+
+            if orig_path.exists():
+                draw_price_tag(orig_path, code, new_price, labeled_path)
+                try:
+                    folder_id, folder_url = get_or_create_vehicle_folder(code)
+                    if folder_id:
+                        upload_to_drive(labeled_path, f"{code}_標價_{new_price}.jpg", folder_id)
+                except Exception:
+                    folder_url = ""
+
+            found, item_name = update_sheet_price(code, new_price, folder_url)
+            if not found:
+                reply_txt = f"找不到編號 {code}，請確認試算表內是否有這個編號喔！"
+                with ApiClient(configuration) as api_client:
+                    MessagingApi(api_client).reply_message(
+                        ReplyMessageRequest(reply_token=event.reply_token, messages=[TextMessage(text=reply_txt)])
                     )
-                ],
+                return
+
+            if orig_path.exists() and BASE_URL:
+                img_url = f"{BASE_URL}/images/{new_filename}"
+                messages.append(
+                    ImageMessage(original_content_url=img_url, preview_image_url=img_url)
+                )
+                reply_txt = f"💰 已更新 {code}（{item_name}）的最終定價為 NT${new_price:,}，並重新產生標價圖與存進 {code} 相簿！"
+            else:
+                reply_txt = f"💰 已更新試算表 {code}（{item_name}）為 NT${new_price:,}！"
+            messages.append(TextMessage(text=reply_txt))
+
+            with ApiClient(configuration) as api_client:
+                MessagingApi(api_client).reply_message(
+                    ReplyMessageRequest(reply_token=event.reply_token, messages=messages)
+                )
+            return
+
+        # 6. 單打編號查詢：同時回傳「有標示價格的那張照片」＋「內容與金額」
+        lookup_code = parse_lookup_command(text)
+        if lookup_code:
+            result_txt = lookup_sheet_item(lookup_code)
+            if not result_txt:
+                result_txt = (
+                    f"試算表裡目前找不到編號 {lookup_code} 喔！\n"
+                    f"如果要新增這台車，請傳「{lookup_code} 車名」或直接傳照片給我。"
+                )
+                with ApiClient(configuration) as api_client:
+                    MessagingApi(api_client).reply_message(
+                        ReplyMessageRequest(reply_token=event.reply_token, messages=[TextMessage(text=result_txt)])
+                    )
+                return
+
+            messages = []
+            labeled_fname = get_labeled_image_filename(lookup_code)
+            if labeled_fname and BASE_URL:
+                img_url = f"{BASE_URL}/images/{labeled_fname}"
+                messages.append(
+                    ImageMessage(original_content_url=img_url, preview_image_url=img_url)
+                )
+            messages.append(TextMessage(text=result_txt))
+
+            with ApiClient(configuration) as api_client:
+                MessagingApi(api_client).reply_message(
+                    ReplyMessageRequest(reply_token=event.reply_token, messages=messages)
+                )
+            return
+
+        # 7. 待補充編號品名的照片
+        state = PENDING_STATE.get(user_id)
+        if state and state.get("mode") == "wait_meta" and (now - state["ts"] < STATE_TTL_SECONDS):
+            code, item_name = parse_item_meta(text)
+            img_path = Path(state["image_path"])
+            if img_path.exists():
+                folder_id, folder_url = process_first_photo_and_reply(
+                    event.reply_token, img_path, code, item_name
+                )
+                PENDING_STATE[user_id] = {
+                    "mode": "wait_image",
+                    "code": code,
+                    "name": item_name,
+                    "photo_count": 1,
+                    "folder_id": folder_id,
+                    "folder_url": folder_url,
+                    "ts": now,
+                }
+                return
+
+        # 8. 收到「編號 品名」，進入等待照片模式（支援連續傳最多 10 張）
+        code, item_name = parse_item_meta(text)
+        PENDING_STATE[user_id] = {
+            "mode": "wait_image",
+            "code": code,
+            "name": item_name,
+            "photo_count": 0,
+            "folder_id": "",
+            "folder_url": "",
+            "ts": now,
+        }
+        with ApiClient(configuration) as api_client:
+            MessagingApi(api_client).reply_message(
+                ReplyMessageRequest(
+                    reply_token=event.reply_token,
+                    messages=[
+                        TextMessage(
+                            text=f"收到！編號：{code}｜品名：{item_name}\n請接著傳送商品照片給我 📸（可連續傳 1～10 張，第 1 張會估價標價，其餘自動收進 {code} 相簿）"
+                        )
+                    ],
+                )
             )
-        )
 
 
 @handler.add(MessageEvent, message=ImageMessageContent)
@@ -709,33 +1051,65 @@ def handle_image(event: MessageEvent):
         blob_api = MessagingApiBlob(api_client)
         image_bytes = blob_api.get_message_content(event.message.id)
 
-    temp_path = UPLOAD_DIR / f"tmp_{user_id}_{int(now)}.jpg"
-    temp_path.write_bytes(image_bytes)
+    with get_user_lock(user_id):
+        state = PENDING_STATE.get(user_id)
+        if state and state.get("mode") == "wait_image" and (now - state["ts"] < STATE_TTL_SECONDS):
+            code = state["code"]
+            item_name = state["name"]
+            count = state.get("photo_count", 0) + 1
+            state["photo_count"] = count
+            state["ts"] = now
 
-    state = PENDING_STATE.get(user_id)
-    if state and state.get("mode") == "wait_image" and (now - state["ts"] < STATE_TTL_SECONDS):
-        code = state["code"]
-        item_name = state["name"]
-        PENDING_STATE.pop(user_id, None)
-        process_and_reply(event.reply_token, temp_path, code, item_name)
-        return
+            if count == 1:
+                temp_path = UPLOAD_DIR / f"tmp_{user_id}_{int(now)}.jpg"
+                temp_path.write_bytes(image_bytes)
+                folder_id, folder_url = process_first_photo_and_reply(
+                    event.reply_token, temp_path, code, item_name
+                )
+                state["folder_id"] = folder_id
+                state["folder_url"] = folder_url
+                return
 
-    PENDING_STATE[user_id] = {
-        "mode": "wait_meta",
-        "image_path": str(temp_path),
-        "ts": now,
-    }
-    with ApiClient(configuration) as api_client:
-        MessagingApi(api_client).reply_message(
-            ReplyMessageRequest(
-                reply_token=event.reply_token,
-                messages=[
-                    TextMessage(
-                        text="收到照片了！請回覆「編號 品名」（例如：A01 折疊腳踏車），我馬上幫你估價與標價。"
+            extra_path = UPLOAD_DIR / f"{code}_{count}_{int(now)}.jpg"
+            extra_path.write_bytes(image_bytes)
+            folder_id = state.get("folder_id", "")
+            if not folder_id:
+                folder_id, _ = get_or_create_vehicle_folder(code)
+                state["folder_id"] = folder_id
+            if folder_id:
+                upload_to_drive(extra_path, f"{code}_原圖_{count}.jpg", folder_id)
+
+            with ApiClient(configuration) as api_client:
+                MessagingApi(api_client).reply_message(
+                    ReplyMessageRequest(
+                        reply_token=event.reply_token,
+                        messages=[
+                            TextMessage(
+                                text=f"📸 已收錄第 {count} 張照片到 {code} 雲端相簿！（換下一台車時直接輸入新「編號 車名」即可）"
+                            )
+                        ],
                     )
-                ],
+                )
+            return
+
+        temp_path = UPLOAD_DIR / f"tmp_{user_id}_{int(now)}.jpg"
+        temp_path.write_bytes(image_bytes)
+        PENDING_STATE[user_id] = {
+            "mode": "wait_meta",
+            "image_path": str(temp_path),
+            "ts": now,
+        }
+        with ApiClient(configuration) as api_client:
+            MessagingApi(api_client).reply_message(
+                ReplyMessageRequest(
+                    reply_token=event.reply_token,
+                    messages=[
+                        TextMessage(
+                            text="收到照片了！請回覆「編號 品名」（例如：B160 紅色折疊腳踏車），我馬上幫你估價與建立相簿。"
+                        )
+                    ],
+                )
             )
-        )
 
 
 if __name__ == "__main__":
