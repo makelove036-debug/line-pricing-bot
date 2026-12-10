@@ -948,16 +948,16 @@ def parse_item_meta(text: str) -> tuple[str, str]:
 
 
 def parse_price_update(text: str) -> tuple[str, int] | None:
-    """解析改價指令，例如 'A01 改 2800' 或 '改價 A01 2800' 或 'A01 2800'。"""
+    """解析改價指令，例如 'A01 改 2800'、'改價 A01 2800' 或 'A01 2800'（必須有空白或改價字眼，避免誤判 B160）。"""
     cleaned = text.strip()
     patterns = [
-        r"^(?:改價\s*)?([A-Za-z0-9_-]{1,12})\s*(?:改|調為|定價|=|：|:)?\s*(\d{2,7})$",
-        r"^([A-Za-z0-9_-]{1,12})\s+改\s*(\d{2,7})$",
+        r"^(?:改價\s*)?([A-Za-z0-9_-]{1,12})\s*(?:改|調為|定價|=|：|:)\s*(?:NT\$|\$)?\s*([\d,]{2,7})\s*元?$",
+        r"^(?:改價\s+)?([A-Za-z0-9_-]{1,12})\s+(?:NT\$|\$)?\s*([\d,]{2,7})\s*元?$",
     ]
     for pat in patterns:
-        m = re.match(pat, cleaned)
+        m = re.match(pat, cleaned, flags=re.IGNORECASE)
         if m:
-            return m.group(1).upper(), int(m.group(2))
+            return m.group(1).upper(), int(m.group(2).replace(",", ""))
     return None
 
 
