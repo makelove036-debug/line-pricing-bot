@@ -317,16 +317,20 @@ def get_labeled_image_filename(code: str) -> str | None:
     # 從 Google Drive 該車資料夾找最新的標價圖
     folder_id, _ = get_or_create_vehicle_folder(code_upper, create_if_missing=False)
     print(f"[查圖] {code_upper} folder_id={folder_id!r}", flush=True)
-    if not folder_id:
-        return None
     creds = get_google_credentials()
     authed = AuthorizedSession(creds)
-    q = f"name contains '{code_upper}_標價_' and '{folder_id}' in parents and trashed=false"
+    if folder_id:
+        q = f"name contains '{code_upper}_標價_' and '{folder_id}' in parents and trashed=false"
+    else:
+        # 資料夾搜尋不到時，直接全域搜尋標價圖檔名
+        q = f"name contains '{code_upper}_標價_' and trashed=false"
+        print(f"[查圖] {code_upper} 改用全域搜尋標價圖", flush=True)
     resp = authed.get(
         "https://www.googleapis.com/drive/v3/files",
         params={"q": q, "fields": "files(id,name)", "orderBy": "createdTime desc", "pageSize": 1, "supportsAllDrives": True, "includeItemsFromAllDrives": True, "corpora": "allDrives"},
         timeout=15,
     )
+    print(f"[查圖] {code_upper} search_status={resp.status_code} body={resp.text[:300]!r}", flush=True)
     if resp.status_code < 400:
         files = resp.json().get("files", [])
         if files:
@@ -335,6 +339,7 @@ def get_labeled_image_filename(code: str) -> str | None:
                 f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media&supportsAllDrives=true",
                 timeout=30,
             )
+            print(f"[查圖] {code_upper} download_status={dl.status_code}", flush=True)
             if dl.status_code < 400:
                 fname = f"{code_upper}_{int(time.time())}.jpg"
                 (LABELED_DIR / fname).write_bytes(dl.content)
