@@ -870,46 +870,67 @@ def delete_all_sold_items() -> str:
 
 
 def get_sheet_summary() -> str:
-    """讀取試算表目前統計資訊。"""
+    """讀取試算表目前完整統整明細（區分在庫與已售出）。"""
     ws = get_gspread_worksheet()
     rows = ws.get_all_values()
     if len(rows) <= 1:
         return "目前試算表還沒有任何商品資料喔！"
 
-    items = []
-    total_suggested = 0
-    total_final = 0
-    priced_count = 0
+    active_items = []
+    sold_items = []
+    total_active_amount = 0
+    total_sold_amount = 0
 
     for idx, r in enumerate(rows[1:], start=2):
         if not r or not str(r[0]).strip():
             continue
         if idx == len(rows) and str(r[0]).strip().isdigit():
             continue
-        code = r[0].strip()
+        code = r[0].strip().upper()
         name = r[1].strip() if len(r) > 1 else ""
         s_price = re.sub(r"[^\d]", "", r[3]) if len(r) > 3 else ""
         f_price = re.sub(r"[^\d]", "", r[4]) if len(r) > 4 else ""
         status = r[6].strip() if len(r) > 6 else ""
+        sold_date = r[8].strip() if len(r) > 8 else ""
+        a_price = re.sub(r"[^\d]", "", r[10]) if len(r) > 10 else ""
 
         s_val = int(s_price) if s_price else 0
         f_val = int(f_price) if f_price else 0
-        total_suggested += s_val
-        if f_val > 0:
-            total_final += f_val
-            priced_count += 1
-        price_disp = f"NT${f_val:,}" if f_val else f"(建議 NT${s_val:,})"
-        items.append(f"• {code}｜{name}｜{price_disp}｜{status}")
+        listed_val = f_val if f_val > 0 else s_val
 
-    preview = "\n".join(items[:15])
-    more = f"\n…還有 {len(items) - 15} 筆" if len(items) > 15 else ""
-    return (
-        f"📊 試算表目前統整\n"
-        f"總件數：{len(items)} 件（已定價 {priced_count} 件）\n"
-        f"總建議售價：NT${total_suggested:,}\n"
-        f"總最終定價：NT${total_final:,}\n\n"
-        f"{preview}{more}"
-    )
+        if status == "已售出":
+            actual_val = int(a_price) if a_price else listed_val
+            total_sold_amount += actual_val
+            date_tag = f"（{sold_date}）" if sold_date else ""
+            sold_items.append(f"• {code}｜{name}｜實售 NT${actual_val:,}{date_tag}")
+        else:
+            total_active_amount += listed_val
+            price_disp = f"NT${f_val:,}" if f_val > 0 else f"建議 NT${s_val:,}"
+            active_items.append(f"• {code}｜{name}｜{price_disp}｜{status or '待確認'}")
+
+    total_count = len(active_items) + len(sold_items)
+    if total_count == 0:
+        return "目前試算表還沒有任何商品資料喔！"
+
+    sections = [
+        f"📊 全部商品統整明細",
+        f"總計：{total_count} 台（在庫 {len(active_items)} 台｜已售出 {len(sold_items)} 台）",
+        f"在庫定價總額：NT${total_active_amount:,}",
+        f"已售出實收總額：NT${total_sold_amount:,}",
+    ]
+
+    if active_items:
+        shown_active = active_items[:30]
+        more_a = f"\n…還有 {len(active_items) - 30} 台在庫" if len(active_items) > 30 else ""
+        sections.append("\n🚲 【在庫／上架中】\n" + "\n".join(shown_active) + more_a)
+
+    if sold_items:
+        shown_sold = sold_items[:20]
+        more_s = f"\n…還有 {len(sold_items) - 20} 台已售出" if len(sold_items) > 20 else ""
+        sections.append("\n✅ 【已售出】\n" + "\n".join(shown_sold) + more_s)
+
+    sections.append(f"\n📄 完整試算表：https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}")
+    return "\n".join(sections)
 
 
 STORE_TEMPLATE_BODY = """專賣二手腳踏車
@@ -1370,7 +1391,7 @@ def handle_text(event: MessageEvent):
             return
 
         # 3. 查詢全部清單
-        if text in {"清單", "列表", "統計", "查詢"}:
+        if text in {"我要統整資料", "統整資料", "我要統整", "統整", "明細", "清單", "列表", "統計", "查詢"}:
             summary = get_sheet_summary()
             with ApiClient(configuration) as api_client:
                 MessagingApi(api_client).reply_message(
