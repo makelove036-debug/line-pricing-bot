@@ -97,7 +97,7 @@ def get_admin_user_id() -> str:
             q = f"name='_bot_admin.json' and '{DRIVE_FOLDER_ID}' in parents and trashed=false"
             resp = authed.get(
                 "https://www.googleapis.com/drive/v3/files",
-                params={"q": q, "fields": "files(id)", "pageSize": 1, "supportsAllDrives": True, "includeItemsFromAllDrives": True},
+                params={"q": q, "fields": "files(id)", "pageSize": 1, "supportsAllDrives": True, "includeItemsFromAllDrives": True, "corpora": "allDrives"},
                 timeout=10,
             )
             if resp.status_code < 400:
@@ -136,7 +136,7 @@ def save_admin_user_id(user_id: str) -> None:
             q = f"name='_bot_admin.json' and '{DRIVE_FOLDER_ID}' in parents and trashed=false"
             resp = authed.get(
                 "https://www.googleapis.com/drive/v3/files",
-                params={"q": q, "fields": "files(id)", "pageSize": 1, "supportsAllDrives": True, "includeItemsFromAllDrives": True},
+                params={"q": q, "fields": "files(id)", "pageSize": 1, "supportsAllDrives": True, "includeItemsFromAllDrives": True, "corpora": "allDrives"},
                 timeout=10,
             )
             if resp.status_code < 400 and resp.json().get("files"):
@@ -187,7 +187,7 @@ def get_or_create_vehicle_folder(code: str, create_if_missing: bool = True) -> t
     )
     resp = authed.get(
         "https://www.googleapis.com/drive/v3/files",
-        params={"q": q, "fields": "files(id,webViewLink)", "pageSize": 1, "supportsAllDrives": True, "includeItemsFromAllDrives": True},
+        params={"q": q, "fields": "files(id,webViewLink)", "pageSize": 1, "supportsAllDrives": True, "includeItemsFromAllDrives": True, "corpora": "allDrives"},
         timeout=15,
     )
     if resp.status_code < 400:
@@ -286,7 +286,7 @@ def download_original_from_drive(code: str, dest_path: Path) -> bool:
         q = f"name='{fname}' and '{folder_id}' in parents and trashed=false"
         resp = authed.get(
             "https://www.googleapis.com/drive/v3/files",
-            params={"q": q, "fields": "files(id,name)", "orderBy": "createdTime desc", "pageSize": 1, "supportsAllDrives": True, "includeItemsFromAllDrives": True},
+            params={"q": q, "fields": "files(id,name)", "orderBy": "createdTime desc", "pageSize": 1, "supportsAllDrives": True, "includeItemsFromAllDrives": True, "corpora": "allDrives"},
             timeout=15,
         )
         if resp.status_code < 400:
@@ -324,7 +324,7 @@ def get_labeled_image_filename(code: str) -> str | None:
     q = f"name contains '{code_upper}_標價_' and '{folder_id}' in parents and trashed=false"
     resp = authed.get(
         "https://www.googleapis.com/drive/v3/files",
-        params={"q": q, "fields": "files(id,name)", "orderBy": "createdTime desc", "pageSize": 1, "supportsAllDrives": True, "includeItemsFromAllDrives": True},
+        params={"q": q, "fields": "files(id,name)", "orderBy": "createdTime desc", "pageSize": 1, "supportsAllDrives": True, "includeItemsFromAllDrives": True, "corpora": "allDrives"},
         timeout=15,
     )
     if resp.status_code < 400:
