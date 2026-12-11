@@ -3,6 +3,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -788,6 +789,129 @@ def get_sheet_summary() -> str:
     )
 
 
+STORE_TEMPLATE_BODY = """專賣二手腳踏車
+每台車都有 檢查、整理、清潔
+買回去即可騎乘 👍
+🚲 現場多台腳踏車可挑選🚲
+📌 商品說明
+▲ 二手商品多少有使用痕跡，高標者請略過
+▲ 功能正常，好騎無待修
+▲ 每台車都有整理清潔
+━━━━━━━━━━━━
+⚠️ 注意事項
+🧡 限定自取，不寄送
+🧡 先到先得，不保留
+🧡 看過喜歡再購買
+🧡 二手商品售出不退
+━━━━━━━━━━━━
+📍 面交地點
+高雄鳳山區武漢里活動中心附近
+（830高雄市鳳山區武漢里武營路239巷23號）
+🕒 面交時間
+星期一～六
+9:30－12:00
+14:30－17:30
+星期日
+9:30－11:30
+🔎 想看更多腳踏車可以點我頭像往下滑
+🚲 喜歡建議先來試騎看看😊"""
+
+
+def parse_listing_command(text: str) -> tuple[bool, str | None]:
+    """解析 '我要上架' 或 '我要上架 B160' 指令。"""
+    cleaned = text.strip()
+    if cleaned in {"我要上架", "上架模板", "上架清單", "上架文案", "上架"}:
+        return True, None
+    m = re.match(
+        r"^(?:我要上架|上架模板|上架文案|上架)\s*([A-Za-z]+\d+[A-Za-z0-9_-]*)$",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    if m:
+        return True, m.group(1).upper()
+    m2 = re.match(
+        r"^([A-Za-z]+\d+[A-Za-z0-9_-]*)\s*(?:我要上架|上架模板|上架文案|上架)$",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    if m2:
+        return True, m2.group(1).upper()
+    return False, None
+
+
+def get_listing_templates_message(target_code: str | None = None) -> str:
+    """從試算表挑出待上架／上架中車款，產生可直接複製貼到臉書的上架模板。"""
+    ws = get_gspread_worksheet()
+    rows = ws.get_all_values()
+    if len(rows) <= 1:
+        return "目前試算表還沒有任何商品資料喔！"
+
+    matched_blocks = []
+    for idx, r in enumerate(rows[1:], start=2):
+        if not r or not str(r[0]).strip():
+            continue
+        if idx == len(rows) and str(r[0]).strip().isdigit():
+            continue
+        code = r[0].strip().upper()
+        status = r[6].strip() if len(r) > 6 else ""
+
+        if target_code:
+            if code != target_code:
+                continue
+        else:
+            if status == "已售出":
+                continue
+
+        name = r[1].strip() if len(r) > 1 else ""
+        condition = r[2].strip() if len(r) > 2 else ""
+        s_price = re.sub(r"[^\d]", "", r[3]) if len(r) > 3 else ""
+        f_price = re.sub(r"[^\d]", "", r[4]) if len(r) > 4 else ""
+        note = r[7].strip() if len(r) > 7 else ""
+        photo_link = r[9].strip() if len(r) > 9 else ""
+
+        val = int(f_price) if f_price else (int(s_price) if s_price else 0)
+        price_str = f"NT${val:,}" if val > 0 else "尚未定價"
+
+        if target_code:
+            lines = [
+                f"商品金額: {price_str}",
+                f"編號：{code}｜{name}",
+                STORE_TEMPLATE_BODY,
+            ]
+            if photo_link:
+                lines.append(f"\n📁 照片相簿：{photo_link}")
+            return "\n".join(lines)
+
+        block = [
+            f"【{code}】{name}",
+            f"售價：{price_str}｜車況：{condition or '二手良好'}｜狀態：{status or '待上架'}",
+        ]
+        if note:
+            block.append(f"說明：{note}")
+        if photo_link:
+            block.append(f"相簿：{photo_link}")
+        matched_blocks.append("\n".join(block))
+
+    if target_code:
+        return f"找不到編號 {target_code} 的資料喔！"
+
+    if not matched_blocks:
+        return "目前試算表裡沒有待上架的車款喔（全部都已售出或尚未新增）！"
+
+    total_count = len(matched_blocks)
+    shown_blocks = matched_blocks[:10]
+    more_hint = f"\n\n（僅顯示前 10 台，共 {total_count} 台）" if total_count > 10 else ""
+    body = "\n\n".join(shown_blocks)
+    return (
+        f"📋 待上架／上架中清單（共 {total_count} 台）\n\n"
+        f"{body}{more_hint}\n\n"
+        f"━━━━━━━━━━━━\n"
+        f"📝 專屬上架文案模板：\n\n"
+        f"商品金額:\n{STORE_TEMPLATE_BODY}\n\n"
+        f"💡 想直接拿某一台「已填好金額的完整文案＋標價照片」，請傳：我要上架 編號（例如：我要上架 B160）"
+    )
+
+
 def parse_lookup_command(text: str) -> str | None:
     """解析單純輸入編號的查詢指令，例如 'B160'、'查 B160' 或 'B160 多少錢'。"""
     m = re.match(
@@ -812,12 +936,12 @@ def parse_collect_command(text: str) -> tuple[str, int] | None:
 
 
 def parse_item_meta(text: str) -> tuple[str, str]:
-    """解析 'A01 折疊腳踏車' 或 'B160二手...' 格式，回傳 (編號, 品名)。"""
-    cleaned = text.strip()
-    match = re.match(r"^([A-Za-z0-9_-]{1,12})[\s,，:：]+(.+)$", cleaned)
+    """解析 'A01 折疊腳踏車'、'#B160 折疊...' 或 'B160二手...' 格式，回傳 (編號, 品名)。"""
+    cleaned = unicodedata.normalize("NFKC", text).strip().lstrip("#＃")
+    match = re.match(r"^([A-Za-z0-9_-]{1,12})[\s,，:：]+(.+)$", cleaned, flags=re.DOTALL)
     if match:
         return match.group(1).upper(), match.group(2).strip()
-    match_nospace = re.match(r"^([A-Za-z]+\d+[A-Za-z0-9_-]*)([\u4e00-\u9fff].+)$", cleaned)
+    match_nospace = re.match(r"^([A-Za-z]+\d+[A-Za-z0-9_-]*)([\u4e00-\u9fff].+)$", cleaned, flags=re.DOTALL)
     if match_nospace:
         return match_nospace.group(1).upper(), match_nospace.group(2).strip()
     auto_code = f"P{int(time.time()) % 10000:04d}"
@@ -825,16 +949,16 @@ def parse_item_meta(text: str) -> tuple[str, str]:
 
 
 def parse_price_update(text: str) -> tuple[str, int] | None:
-    """解析改價指令，例如 'A01 改 2800' 或 '改價 A01 2800' 或 'A01 2800'。"""
+    """解析改價指令，例如 'A01 改 2800'、'改價 A01 2800' 或 'A01 2800'（必須有空白或改價字眼，避免誤判 B160）。"""
     cleaned = text.strip()
     patterns = [
-        r"^(?:改價\s*)?([A-Za-z0-9_-]{1,12})\s*(?:改|調為|定價|=|：|:)?\s*(\d{2,7})$",
-        r"^([A-Za-z0-9_-]{1,12})\s+改\s*(\d{2,7})$",
+        r"^(?:改價\s*)?([A-Za-z0-9_-]{1,12})\s*(?:改|調為|定價|=|：|:)\s*(?:NT\$|\$)?\s*([\d,]{2,7})\s*元?$",
+        r"^(?:改價\s+)?([A-Za-z0-9_-]{1,12})\s+(?:NT\$|\$)?\s*([\d,]{2,7})\s*元?$",
     ]
     for pat in patterns:
-        m = re.match(pat, cleaned)
+        m = re.match(pat, cleaned, flags=re.IGNORECASE)
         if m:
-            return m.group(1).upper(), int(m.group(2))
+            return m.group(1).upper(), int(m.group(2).replace(",", ""))
     return None
 
 
@@ -1087,6 +1211,25 @@ def handle_text(event: MessageEvent):
             with ApiClient(configuration) as api_client:
                 MessagingApi(api_client).reply_message(
                     ReplyMessageRequest(reply_token=event.reply_token, messages=[TextMessage(text=result)])
+                )
+            return
+
+        # 2.5 我要上架（輸出可直接複製的臉書上架模板）
+        is_listing_cmd, listing_code = parse_listing_command(text)
+        if is_listing_cmd:
+            tpl_msg = get_listing_templates_message(listing_code)
+            messages = []
+            if listing_code and not tpl_msg.startswith("找不到編號"):
+                labeled_fname = get_labeled_image_filename(listing_code)
+                if labeled_fname and BASE_URL:
+                    img_url = f"{BASE_URL}/images/{labeled_fname}"
+                    messages.append(
+                        ImageMessage(original_content_url=img_url, preview_image_url=img_url)
+                    )
+            messages.append(TextMessage(text=tpl_msg))
+            with ApiClient(configuration) as api_client:
+                MessagingApi(api_client).reply_message(
+                    ReplyMessageRequest(reply_token=event.reply_token, messages=messages)
                 )
             return
 
