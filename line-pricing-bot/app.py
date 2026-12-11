@@ -3,7 +3,6 @@ import os
 import re
 import threading
 import time
-import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -98,14 +97,14 @@ def get_admin_user_id() -> str:
             q = f"name='_bot_admin.json' and '{DRIVE_FOLDER_ID}' in parents and trashed=false"
             resp = authed.get(
                 "https://www.googleapis.com/drive/v3/files",
-                params={"q": q, "fields": "files(id)", "pageSize": 1},
+                params={"q": q, "fields": "files(id)", "pageSize": 1, "supportsAllDrives": True, "includeItemsFromAllDrives": True},
                 timeout=10,
             )
             if resp.status_code < 400:
                 files = resp.json().get("files", [])
                 if files:
                     dl = authed.get(
-                        f"https://www.googleapis.com/drive/v3/files/{files[0]['id']}?alt=media",
+                        f"https://www.googleapis.com/drive/v3/files/{files[0]['id']}?alt=media&supportsAllDrives=true",
                         timeout=10,
                     )
                     if dl.status_code < 400:
@@ -137,7 +136,7 @@ def save_admin_user_id(user_id: str) -> None:
             q = f"name='_bot_admin.json' and '{DRIVE_FOLDER_ID}' in parents and trashed=false"
             resp = authed.get(
                 "https://www.googleapis.com/drive/v3/files",
-                params={"q": q, "fields": "files(id)", "pageSize": 1},
+                params={"q": q, "fields": "files(id)", "pageSize": 1, "supportsAllDrives": True, "includeItemsFromAllDrives": True},
                 timeout=10,
             )
             if resp.status_code < 400 and resp.json().get("files"):
@@ -152,80 +151,6 @@ def save_admin_user_id(user_id: str) -> None:
                 upload_to_drive(tmp_json, "_bot_admin.json", DRIVE_FOLDER_ID)
         except Exception:
             pass
-
-
-SEQ_FILE = Path("storage/last_seq.txt")
-
-
-def get_next_auto_code(prefix: str = "B") -> str:
-    """自動依序產生下一個商品編號（例如 B001、B161、B162...），刪除舊資料也不重複。"""
-    max_num = 0
-
-    if SEQ_FILE.exists():
-        raw = SEQ_FILE.read_text(encoding="utf-8").strip()
-        if raw.isdigit():
-            max_num = max(max_num, int(raw))
-
-    if DRIVE_FOLDER_ID:
-        try:
-            creds = get_google_credentials()
-            authed = AuthorizedSession(creds)
-            q = f"name='_bot_seq.json' and '{DRIVE_FOLDER_ID}' in parents and trashed=false"
-            resp = authed.get(
-                "https://www.googleapis.com/drive/v3/files",
-                params={"q": q, "fields": "files(id)", "pageSize": 1},
-                timeout=10,
-            )
-            if resp.status_code < 400 and resp.json().get("files"):
-                dl = authed.get(
-                    f"https://www.googleapis.com/drive/v3/files/{resp.json()['files'][0]['id']}?alt=media",
-                    timeout=10,
-                )
-                if dl.status_code < 400:
-                    max_num = max(max_num, int(dl.json().get("last_num", 0)))
-        except Exception:
-            pass
-
-    try:
-        ws = get_gspread_worksheet()
-        col_a = ws.col_values(1)
-        for val in col_a[1:]:
-            m = re.match(rf"^{re.escape(prefix)}(\d+)$", str(val).strip().upper())
-            if m:
-                max_num = max(max_num, int(m.group(1)))
-    except Exception:
-        pass
-
-    next_num = max_num + 1
-    SEQ_FILE.parent.mkdir(parents=True, exist_ok=True)
-    SEQ_FILE.write_text(str(next_num), encoding="utf-8")
-
-    if DRIVE_FOLDER_ID:
-        try:
-            tmp_seq = SEQ_FILE.parent / "_bot_seq.json"
-            tmp_seq.write_text(json.dumps({"last_num": next_num}), encoding="utf-8")
-            creds = get_google_credentials()
-            authed = AuthorizedSession(creds)
-            q = f"name='_bot_seq.json' and '{DRIVE_FOLDER_ID}' in parents and trashed=false"
-            resp = authed.get(
-                "https://www.googleapis.com/drive/v3/files",
-                params={"q": q, "fields": "files(id)", "pageSize": 1},
-                timeout=10,
-            )
-            if resp.status_code < 400 and resp.json().get("files"):
-                fid = resp.json()["files"][0]["id"]
-                authed.patch(
-                    f"https://www.googleapis.com/upload/drive/v3/files/{fid}?uploadType=media",
-                    headers={"Content-Type": "application/json"},
-                    data=tmp_seq.read_bytes(),
-                    timeout=10,
-                )
-            else:
-                upload_to_drive(tmp_seq, "_bot_seq.json", DRIVE_FOLDER_ID)
-        except Exception:
-            pass
-
-    return f"{prefix}{next_num:03d}"
 
 
 def get_google_credentials() -> Credentials:
@@ -262,7 +187,7 @@ def get_or_create_vehicle_folder(code: str, create_if_missing: bool = True) -> t
     )
     resp = authed.get(
         "https://www.googleapis.com/drive/v3/files",
-        params={"q": q, "fields": "files(id,webViewLink)", "pageSize": 1},
+        params={"q": q, "fields": "files(id,webViewLink)", "pageSize": 1, "supportsAllDrives": True, "includeItemsFromAllDrives": True},
         timeout=15,
     )
     if resp.status_code < 400:
@@ -276,7 +201,7 @@ def get_or_create_vehicle_folder(code: str, create_if_missing: bool = True) -> t
         return "", ""
 
     create_resp = authed.post(
-        "https://www.googleapis.com/drive/v3/files?fields=id,webViewLink",
+        "https://www.googleapis.com/drive/v3/files?fields=id,webViewLink&supportsAllDrives=true",
         json={
             "name": code_upper,
             "mimeType": "application/vnd.google-apps.folder",
@@ -332,7 +257,7 @@ def upload_to_drive(file_path: Path, drive_filename: str, parent_folder_id: str 
     ).encode("utf-8") + img_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
 
     resp = authed.post(
-        "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,webViewLink",
+        "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,webViewLink&supportsAllDrives=true",
         headers={"Content-Type": f"multipart/related; boundary={boundary}"},
         data=body,
         timeout=30,
@@ -361,7 +286,7 @@ def download_original_from_drive(code: str, dest_path: Path) -> bool:
         q = f"name='{fname}' and '{folder_id}' in parents and trashed=false"
         resp = authed.get(
             "https://www.googleapis.com/drive/v3/files",
-            params={"q": q, "fields": "files(id,name)", "orderBy": "createdTime desc", "pageSize": 1},
+            params={"q": q, "fields": "files(id,name)", "orderBy": "createdTime desc", "pageSize": 1, "supportsAllDrives": True, "includeItemsFromAllDrives": True},
             timeout=15,
         )
         if resp.status_code < 400:
@@ -369,62 +294,13 @@ def download_original_from_drive(code: str, dest_path: Path) -> bool:
             if files:
                 file_id = files[0]["id"]
                 dl = authed.get(
-                    f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media",
+                    f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media&supportsAllDrives=true",
                     timeout=30,
                 )
                 if dl.status_code < 400:
                     dest_path.write_bytes(dl.content)
                     return True
     return False
-
-
-def download_nth_original_from_drive(code: str, index: int, dest_path: Path) -> bool:
-    """從 Google Drive 該車專屬資料夾抓回第 N 張原圖（例如 B160_原圖_3.jpg）。"""
-    if not DRIVE_FOLDER_ID:
-        return False
-    creds = get_google_credentials()
-    authed = AuthorizedSession(creds)
-    code_upper = code.strip().upper()
-    folder_id, _ = get_or_create_vehicle_folder(code_upper, create_if_missing=False)
-    if not folder_id:
-        return False
-
-    fname = f"{code_upper}_原圖_{index}.jpg"
-    q = f"name='{fname}' and '{folder_id}' in parents and trashed=false"
-    resp = authed.get(
-        "https://www.googleapis.com/drive/v3/files",
-        params={"q": q, "fields": "files(id,name)", "orderBy": "createdTime desc", "pageSize": 1},
-        timeout=15,
-    )
-    if resp.status_code < 400:
-        files = resp.json().get("files", [])
-        if files:
-            file_id = files[0]["id"]
-            dl = authed.get(
-                f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media",
-                timeout=30,
-            )
-            if dl.status_code < 400:
-                dest_path.write_bytes(dl.content)
-                return True
-    return False
-
-
-def get_item_current_price(code: str) -> tuple[bool, str, int]:
-    """取得商品目前定價（優先最終定價，其次建議售價）。"""
-    ws = get_gspread_worksheet()
-    code_upper = code.strip().upper()
-    rows = ws.get_all_values()
-    for r in rows[1:]:
-        if not r or not str(r[0]).strip():
-            continue
-        if str(r[0]).strip().upper() == code_upper:
-            name = r[1].strip() if len(r) > 1 else code_upper
-            s_price = re.sub(r"[^\d]", "", r[3]) if len(r) > 3 else ""
-            f_price = re.sub(r"[^\d]", "", r[4]) if len(r) > 4 else ""
-            val = int(f_price) if f_price else (int(s_price) if s_price else 0)
-            return True, name, val
-    return False, "", 0
 
 
 def get_labeled_image_filename(code: str) -> str | None:
@@ -440,6 +316,7 @@ def get_labeled_image_filename(code: str) -> str | None:
 
     # 從 Google Drive 該車資料夾找最新的標價圖
     folder_id, _ = get_or_create_vehicle_folder(code_upper, create_if_missing=False)
+    print(f"[查圖] {code_upper} folder_id={folder_id!r}", flush=True)
     if not folder_id:
         return None
     creds = get_google_credentials()
@@ -447,7 +324,7 @@ def get_labeled_image_filename(code: str) -> str | None:
     q = f"name contains '{code_upper}_標價_' and '{folder_id}' in parents and trashed=false"
     resp = authed.get(
         "https://www.googleapis.com/drive/v3/files",
-        params={"q": q, "fields": "files(id,name)", "orderBy": "createdTime desc", "pageSize": 1},
+        params={"q": q, "fields": "files(id,name)", "orderBy": "createdTime desc", "pageSize": 1, "supportsAllDrives": True, "includeItemsFromAllDrives": True},
         timeout=15,
     )
     if resp.status_code < 400:
@@ -455,7 +332,7 @@ def get_labeled_image_filename(code: str) -> str | None:
         if files:
             file_id = files[0]["id"]
             dl = authed.get(
-                f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media",
+                f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media&supportsAllDrives=true",
                 timeout=30,
             )
             if dl.status_code < 400:
@@ -870,67 +747,46 @@ def delete_all_sold_items() -> str:
 
 
 def get_sheet_summary() -> str:
-    """讀取試算表目前完整統整明細（區分在庫與已售出）。"""
+    """讀取試算表目前統計資訊。"""
     ws = get_gspread_worksheet()
     rows = ws.get_all_values()
     if len(rows) <= 1:
         return "目前試算表還沒有任何商品資料喔！"
 
-    active_items = []
-    sold_items = []
-    total_active_amount = 0
-    total_sold_amount = 0
+    items = []
+    total_suggested = 0
+    total_final = 0
+    priced_count = 0
 
     for idx, r in enumerate(rows[1:], start=2):
         if not r or not str(r[0]).strip():
             continue
         if idx == len(rows) and str(r[0]).strip().isdigit():
             continue
-        code = r[0].strip().upper()
+        code = r[0].strip()
         name = r[1].strip() if len(r) > 1 else ""
         s_price = re.sub(r"[^\d]", "", r[3]) if len(r) > 3 else ""
         f_price = re.sub(r"[^\d]", "", r[4]) if len(r) > 4 else ""
         status = r[6].strip() if len(r) > 6 else ""
-        sold_date = r[8].strip() if len(r) > 8 else ""
-        a_price = re.sub(r"[^\d]", "", r[10]) if len(r) > 10 else ""
 
         s_val = int(s_price) if s_price else 0
         f_val = int(f_price) if f_price else 0
-        listed_val = f_val if f_val > 0 else s_val
+        total_suggested += s_val
+        if f_val > 0:
+            total_final += f_val
+            priced_count += 1
+        price_disp = f"NT${f_val:,}" if f_val else f"(建議 NT${s_val:,})"
+        items.append(f"• {code}｜{name}｜{price_disp}｜{status}")
 
-        if status == "已售出":
-            actual_val = int(a_price) if a_price else listed_val
-            total_sold_amount += actual_val
-            date_tag = f"（{sold_date}）" if sold_date else ""
-            sold_items.append(f"• {code}｜{name}｜實售 NT${actual_val:,}{date_tag}")
-        else:
-            total_active_amount += listed_val
-            price_disp = f"NT${f_val:,}" if f_val > 0 else f"建議 NT${s_val:,}"
-            active_items.append(f"• {code}｜{name}｜{price_disp}｜{status or '待確認'}")
-
-    total_count = len(active_items) + len(sold_items)
-    if total_count == 0:
-        return "目前試算表還沒有任何商品資料喔！"
-
-    sections = [
-        f"📊 全部商品統整明細",
-        f"總計：{total_count} 台（在庫 {len(active_items)} 台｜已售出 {len(sold_items)} 台）",
-        f"在庫定價總額：NT${total_active_amount:,}",
-        f"已售出實收總額：NT${total_sold_amount:,}",
-    ]
-
-    if active_items:
-        shown_active = active_items[:30]
-        more_a = f"\n…還有 {len(active_items) - 30} 台在庫" if len(active_items) > 30 else ""
-        sections.append("\n🚲 【在庫／上架中】\n" + "\n".join(shown_active) + more_a)
-
-    if sold_items:
-        shown_sold = sold_items[:20]
-        more_s = f"\n…還有 {len(sold_items) - 20} 台已售出" if len(sold_items) > 20 else ""
-        sections.append("\n✅ 【已售出】\n" + "\n".join(shown_sold) + more_s)
-
-    sections.append(f"\n📄 完整試算表：https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}")
-    return "\n".join(sections)
+    preview = "\n".join(items[:15])
+    more = f"\n…還有 {len(items) - 15} 筆" if len(items) > 15 else ""
+    return (
+        f"📊 試算表目前統整\n"
+        f"總件數：{len(items)} 件（已定價 {priced_count} 件）\n"
+        f"總建議售價：NT${total_suggested:,}\n"
+        f"總最終定價：NT${total_final:,}\n\n"
+        f"{preview}{more}"
+    )
 
 
 STORE_TEMPLATE_BODY = """專賣二手腳踏車
@@ -1066,11 +922,11 @@ def parse_lookup_command(text: str) -> str | None:
 
 
 def parse_collect_command(text: str) -> tuple[str, int] | None:
-    """解析群組收款回報指令，例如 'B160已售出1200'、'B160 已售出 1200' 或 'B160 收款 1200'。"""
-    cleaned = unicodedata.normalize("NFKC", text).strip()
+    """解析群組收款回報指令，例如 'B160 收款 2500'、'B160 收款2500' 或 '收款 B160 2500'。"""
+    cleaned = text.strip()
     patterns = [
-        r"^([A-Za-z0-9_-]{1,12})\s*(?:收款|已售出|售出|賣出了|賣出|賣掉)\s*(?:NT\$|\$)?\s*([\d,]{2,9})\s*元?$",
-        r"^(?:收款|已售出|售出)\s*([A-Za-z0-9_-]{1,12})\s+(?:NT\$|\$)?\s*([\d,]{2,9})\s*元?$",
+        r"^([A-Za-z0-9_-]{1,12})\s*收款\s*(?:NT\$|\$)?\s*([\d,]{2,9})\s*元?$",
+        r"^收款\s*([A-Za-z0-9_-]{1,12})\s+(?:NT\$|\$)?\s*([\d,]{2,9})\s*元?$",
     ]
     for pat in patterns:
         m = re.match(pat, cleaned, flags=re.IGNORECASE)
@@ -1079,29 +935,16 @@ def parse_collect_command(text: str) -> tuple[str, int] | None:
     return None
 
 
-def parse_cover_command(text: str) -> tuple[str, int] | None:
-    """解析指定封面標價圖指令，例如 'B160 封面 3' 或 'B160 標價圖 2'。"""
-    cleaned = unicodedata.normalize("NFKC", text).strip()
-    m = re.match(
-        r"^([A-Za-z0-9_-]{1,12})\s*(?:封面|標價圖|改封面)\s*#?(\d{1,2})$",
-        cleaned,
-        flags=re.IGNORECASE,
-    )
-    if m:
-        return m.group(1).upper(), int(m.group(2))
-    return None
-
-
 def parse_item_meta(text: str) -> tuple[str, str]:
-    """解析 'A01 折疊腳踏車' 或純品名 '紅色折疊腳踏車'（未填編號時自動依序編 B001、B161...）。"""
-    cleaned = unicodedata.normalize("NFKC", text).strip().lstrip("#＃")
-    match = re.match(r"^([A-Za-z][A-Za-z0-9_-]{0,11})[\s,，:：]+(.+)$", cleaned, flags=re.DOTALL)
+    """解析 'A01 折疊腳踏車' 或 'B160二手...' 格式，回傳 (編號, 品名)。"""
+    cleaned = text.strip()
+    match = re.match(r"^([A-Za-z0-9_-]{1,12})[\s,，:：]+(.+)$", cleaned)
     if match:
         return match.group(1).upper(), match.group(2).strip()
-    match_nospace = re.match(r"^([A-Za-z]+\d+[A-Za-z0-9_-]*)([\u4e00-\u9fff].+)$", cleaned, flags=re.DOTALL)
+    match_nospace = re.match(r"^([A-Za-z]+\d+[A-Za-z0-9_-]*)([\u4e00-\u9fff].+)$", cleaned)
     if match_nospace:
         return match_nospace.group(1).upper(), match_nospace.group(2).strip()
-    auto_code = get_next_auto_code("B")
+    auto_code = f"P{int(time.time()) % 10000:04d}"
     return auto_code, cleaned
 
 
@@ -1391,7 +1234,7 @@ def handle_text(event: MessageEvent):
             return
 
         # 3. 查詢全部清單
-        if text in {"我要統整資料", "統整資料", "我要統整", "統整", "明細", "清單", "列表", "統計", "查詢"}:
+        if text in {"清單", "列表", "統計", "查詢"}:
             summary = get_sheet_summary()
             with ApiClient(configuration) as api_client:
                 MessagingApi(api_client).reply_message(
@@ -1415,60 +1258,6 @@ def handle_text(event: MessageEvent):
             with ApiClient(configuration) as api_client:
                 MessagingApi(api_client).reply_message(
                     ReplyMessageRequest(reply_token=event.reply_token, messages=[TextMessage(text=reply_txt)])
-                )
-            return
-
-        # 4.5 指定封面標價圖指令（例如 'B160 封面 3'）
-        cover_cmd = parse_cover_command(text)
-        if cover_cmd:
-            code, img_idx = cover_cmd
-            found, item_name, cur_price = get_item_current_price(code)
-            if not found:
-                with ApiClient(configuration) as api_client:
-                    MessagingApi(api_client).reply_message(
-                        ReplyMessageRequest(
-                            reply_token=event.reply_token,
-                            messages=[TextMessage(text=f"找不到編號 {code}，請確認試算表內是否有這個編號喔！")],
-                        )
-                    )
-                return
-
-            orig_path = UPLOAD_DIR / f"{code}.jpg"
-            ok = download_nth_original_from_drive(code, img_idx, orig_path)
-            if not ok:
-                with ApiClient(configuration) as api_client:
-                    MessagingApi(api_client).reply_message(
-                        ReplyMessageRequest(
-                            reply_token=event.reply_token,
-                            messages=[TextMessage(text=f"在 {code} 雲端相簿裡找不到第 {img_idx} 張照片（{code}_原圖_{img_idx}.jpg）喔！")],
-                        )
-                    )
-                return
-
-            new_filename = f"{code}_{int(now)}.jpg"
-            labeled_path = LABELED_DIR / new_filename
-            draw_price_tag(orig_path, code, cur_price, labeled_path)
-            try:
-                folder_id, _ = get_or_create_vehicle_folder(code)
-                if folder_id:
-                    upload_to_drive(labeled_path, f"{code}_標價_{cur_price}.jpg", folder_id)
-            except Exception:
-                pass
-
-            messages = []
-            if BASE_URL:
-                img_url = f"{BASE_URL}/images/{new_filename}"
-                messages.append(
-                    ImageMessage(original_content_url=img_url, preview_image_url=img_url)
-                )
-            messages.append(
-                TextMessage(
-                    text=f"🖼️ 已將 {code}（{item_name}）的標價封面改為第 {img_idx} 張照片（NT${cur_price:,}）！"
-                )
-            )
-            with ApiClient(configuration) as api_client:
-                MessagingApi(api_client).reply_message(
-                    ReplyMessageRequest(reply_token=event.reply_token, messages=messages)
                 )
             return
 
@@ -1658,7 +1447,7 @@ def handle_image(event: MessageEvent):
                     reply_token=event.reply_token,
                     messages=[
                         TextMessage(
-                            text="收到照片了！請直接回覆「品名」（例如：紅色20吋折疊腳踏車），系統會自動依序幫你編號與估價！"
+                            text="收到照片了！請回覆「編號 品名」（例如：B160 紅色折疊腳踏車），我馬上幫你估價與建立相簿。"
                         )
                     ],
                 )
