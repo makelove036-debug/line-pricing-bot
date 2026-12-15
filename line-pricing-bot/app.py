@@ -708,24 +708,19 @@ def photo_lookup(image_bytes: bytes) -> dict:
 
 
 def build_photo_lookup_reply(result: dict, is_group: bool) -> tuple[str | None, str | None]:
-    """組回覆文字與要附的標價圖編號。群組 low/error 回 (None, None) 不回覆防洗版。"""
+    """組回覆文字與要附的標價圖編號。
+    2026-12-15 潘潘改定：群組照片認不出也要回「無法辨認」，不要靜默，
+    不然她不知道機器人是不是壞了。一對一維持原本的回覆。"""
     kind = result.get("kind")
-    if kind == "code":
+    if kind in ("code", "high"):
+        # 認出是哪台（編號牌讀到，或相簿比對高信心）：回覆跟編號查價一樣，
+        # 編號＋品名＋售價，已售出加註；標價照片由 reply_photo_lookup 另附。
         item = result["item"]
-        sold_tag = "（已售出）" if item.get("sold") else ""
-        if is_group:
-            text = f"編號：{item['code']}{sold_tag}\n定價：{format_item_price(item)}"
-        else:
-            text = (f"🔍 照片上的編號是 {item['code']}{sold_tag}\n品名：{item.get('name','')}\n"
-                    f"定價：{format_item_price(item)}\n上架狀態：{item.get('status') or '未填'}")
-        return text, item["code"]
-    if kind == "high":
-        item = result["item"]
-        sold_tag = "（已售出）" if item.get("sold") else ""
-        text = (f"看起來應該是 {item['code']}（{item.get('name','')}）{sold_tag}，"
-                f"定價 {format_item_price(item)}，是這台嗎？價格以編號牌為準喔")
-        return text, item["code"]
+        return format_price_reply(item), item["code"]
     if kind == "medium":
+        if is_group:
+            # 群組：不夠確定也回無法辨認（2026-12-15 潘潘改定），不要靜默
+            return "無法辨認 🙏 這張看不太確定是哪一台，麻煩拍編號牌那一面，或直接打編號（例如 A445）我幫你查價。", None
         cands = result.get("candidates") or []
         listing = "、".join(
             f"{c['code']} {format_item_price(c)}" + ("（已售出）" if c.get("sold") else "")
@@ -734,14 +729,17 @@ def build_photo_lookup_reply(result: dict, is_group: bool) -> tuple[str | None, 
         text = f"看起來可能是這幾台：{listing}。麻煩對一下編號牌，或打編號我幫你查價喔"
         return text, (cands[0]["code"] if cands else None)
     if is_group:
-        return None, None
+        # 群組認不出 / 忙線都回無法辨認（2026-12-15 潘潘改定），不要靜默
+        if kind == "error":
+            return "無法辨認 🙏 查價忙線中，請稍後再傳一次，或直接打編號（例如 A445）查價。", None
+        return "無法辨認 🙏 這張我認不出來，麻煩拍編號牌那一面，或直接打編號（例如 A445）我幫你查價。", None
     if kind == "error":
         return "查價忙線中 🙏 請稍後再傳一次，或直接打編號（例如 A445）查價。", None
     return "這張我認不出來 🙏 麻煩拍編號牌那一面，或直接打編號（例如 A445）我幫你查價。", None
 
 
 def reply_photo_lookup(reply_token: str, result: dict, is_group: bool) -> bool:
-    """依查價結果回覆 LINE（文字+標價圖）。群組認不出不回，回傳是否有回覆。"""
+    """依查價結果回覆 LINE（文字+標價圖）。群組認不出也回「無法辨認」。"""
     text, image_code = build_photo_lookup_reply(result, is_group)
     if text is None:
         return False
@@ -1075,8 +1073,10 @@ def list_sold_events(ws=None) -> list[dict]:
     return events
 
 
-def create_sold_event(code, name, original_price, sold_price, group_id, note="") -> dict:
-    """新增一筆售出事件（金額快照），回傳事件 dict。"""
+def create_sold_event(code, name, original_price, sold_price, group_id, note="",
+                      status="待確認") -> dict:
+    """新增一筆售出事件（金額快照），回傳事件 dict。
+    status="待群組確認"：群組售出先建事件、等群組點 ✅ 才標售出（此時試算表還沒改）。"""
     with _SOLD_CONFIRM_LOCK:
         ws = get_sold_confirm_worksheet()
         now_tw = datetime.now(TZ_TW)
@@ -1091,14 +1091,14 @@ def create_sold_event(code, name, original_price, sold_price, group_id, note="")
         ws.append_row([
             event_id, code.strip().upper(), name or "",
             int(original_price or 0), int(sold_price or 0), sold_at,
-            group_id or "", 0, 0, "{}", "待確認", "", note or "",
+            group_id or "", 0, 0, "{}", status, "", note or "",
         ], value_input_option="USER_ENTERED")
         return {
             "event_id": event_id, "code": code.strip().upper(), "name": name or "",
             "original_price": int(original_price or 0),
             "sold_price": int(sold_price or 0), "sold_at": sold_at,
             "group_id": group_id or "", "votes": {}, "yes": 0, "no": 0,
-            "status": "待確認", "confirmed_at": "", "note": note or "",
+            "status": status, "confirmed_at": "", "note": note or "",
         }
 
 
@@ -1110,10 +1110,72 @@ def latest_sold_event_for_code(code: str, include_cancelled: bool = False) -> di
     return candidates[-1] if candidates else None
 
 
+def _handle_pending_sold_vote(event: dict, user_id, choice,
+                              source_group_id=None) -> tuple[str, str]:
+    """群組售出待確認事件（狀態=待群組確認）的投票處理。
+    ✅ 金額正確：第一次點就真的標售出（試算表改已售出＋售出日期＋實際售出價），
+    之後 Facebook 由系統排程下架；❌ 金額錯誤：取消這次登記，不標售出、不下架，
+    請管理員重新輸入正確金額再觸發一次確認。"""
+    with _SOLD_CONFIRM_LOCK:
+        ws = get_sold_confirm_worksheet()
+        event = next((e for e in list_sold_events(ws)
+                      if e["event_id"] == event["event_id"]), None)
+        if not event:
+            return "notfound", "找不到這筆售出紀錄喔！"
+        if event["status"] != "待群組確認":
+            if event["status"] == "已確認":
+                return "confirmed", "這筆已經確認標售出了 ✅"
+            if event["status"] == "已取消":
+                return "cancelled", "這筆已經取消了喔！"
+            return "confirmed", "這筆已經處理過了喔！"
+        if source_group_id and event["group_id"] and source_group_id != event["group_id"]:
+            return "group_mismatch", ""
+        code = event["code"]
+        votes = dict(event["votes"])
+        votes[user_id] = choice
+        yes = sum(1 for v in votes.values() if v == "yes")
+        no = sum(1 for v in votes.values() if v == "no")
+        ws.update_cell(event["row"], 8, yes)
+        ws.update_cell(event["row"], 9, no)
+        ws.update_cell(event["row"], 10, json.dumps(votes, ensure_ascii=False))
+        if choice == "no":
+            _update_sold_event_status(event, "已取消",
+                                      note="群組 ❌ 金額錯誤，已取消")
+            return "cancelled", (
+                f"❌ 金額不正確，已取消這次售出登記。{code} 還沒標售出、沒有下架喔！\n"
+                f"請管理員重新輸入正確金額，例如「{code} 售出 1400」。")
+        # choice == "yes"：真的標售出（防重複：試算表已是已售出就不再標）
+        snapshot = get_item_snapshot(code)
+        if snapshot and snapshot["status"] == "已售出":
+            _update_sold_event_status(event, "已確認",
+                                      note="群組 ✅ 確認時試算表已是已售出")
+            return "confirmed", f"✅ {code} 試算表上已經是已售出了，沒有重複標。"
+        found, item_name, today_str, recorded = mark_sheet_sold(
+            code, event["sold_price"])
+        if not found:
+            _update_sold_event_status(event, "有問題", note="群組 ✅ 後找不到編號")
+            return "error", f"⚠️ 找不到編號 {code}，無法標售出，請管理員檢查試算表。"
+        _update_sold_event_status(event, "已確認", note="群組 ✅ 確認後標售出")
+        return "ok", (
+            f"✅ 金額正確！{code}（{item_name}）已標售出"
+            f"（{today_str}，實際售出價 NT${recorded:,}）！\n"
+            f"Facebook 將由系統下架，謝謝大家幫忙確認 🙏")
+
+
 def record_sold_vote(event_id, user_id, choice, source_group_id=None) -> tuple[str, str]:
-    """記錄投票。回傳 (狀態, 給點票者的回覆)。每人一票、可改票、管理員不計票。"""
+    """記錄投票。回傳 (狀態, 給點票者的回覆)。每人一票、可改票、管理員不計票。
+    例外：狀態=待群組確認的事件，✅/❌ 直接決定要不要標售出（見 _handle_pending_sold_vote）。"""
     if choice not in ("yes", "no"):
         return "invalid", ""
+    _pending = next((e for e in list_sold_events()
+                     if e["event_id"] == event_id), None)
+    if _pending and _pending["status"] == "待群組確認":
+        return _handle_pending_sold_vote(_pending, user_id, choice,
+                                         source_group_id=source_group_id)
+    if _pending and _pending["status"] == "已確認":
+        return "confirmed", "這筆已經確認標售出了 ✅"
+    if _pending and _pending["status"] == "已取消":
+        return "cancelled", "這筆已經取消了喔！"
     if is_admin(user_id):
         return "admin", "你是管理員，晚上私訊確認就好喔 😊"
     with _SOLD_CONFIRM_LOCK:
@@ -1154,11 +1216,19 @@ def _update_sold_event_status(event: dict, status: str, note: str | None = None)
 
 
 def build_sold_flex_message(event: dict, correction: bool = False):
-    """售出確認 Flex 卡：標價照片、編號、品名、原價、售出價、正確/不正確按鈕。"""
+    """售出確認 Flex 卡：標價照片、編號、品名、原價、售出價、原價與售出價差異、
+    「✅ 金額正確／❌ 金額錯誤」按鈕。待群組確認的卡標題是「待確認・售出」，
+    還沒標售出，等點 ✅ 才標售出。"""
     code = event["code"]
     original = event["original_price"]
     sold = event["sold_price"]
-    title = f"{'✏️ 金額更正・已售出' if correction else '🎉 已售出'} {code}"
+    pending = event.get("status") == "待群組確認"
+    if correction:
+        title = f"✏️ 金額更正・已售出 {code}"
+    elif pending:
+        title = f"⏳ 待確認・售出 {code}"
+    else:
+        title = f"🎉 已售出 {code}"
     sold_line = f"售出金額：NT${sold:,}"
     if original and sold == original:
         sold_line += "（照原價）"
@@ -1169,10 +1239,25 @@ def build_sold_flex_message(event: dict, correction: bool = False):
         {"type": "text", "text": f"原本金額：NT${original:,}" if original else "原本金額：未定價",
          "size": "md", "margin": "md"},
         {"type": "text", "text": sold_line, "size": "md", "weight": "bold"},
-        {"type": "text",
-         "text": "請大家幫忙確認金額對不對 👇\n投票僅供參考，管理員晚上會再核對確認。",
-         "size": "sm", "color": "#888888", "wrap": True, "margin": "md"},
     ]
+    if original and sold != original:
+        diff = sold - original
+        body_contents.append({
+            "type": "text",
+            "text": f"差異：比原價{'便宜' if diff < 0 else '貴'} NT${abs(diff):,}",
+            "size": "md", "weight": "bold", "color": "#E03131"})
+    body_contents.append({
+        "type": "text",
+        "text": ("請大家幫忙確認金額對不對 👇\n"
+                 "點 ✅ 金額正確就會標售出、Facebook 排程下架；"
+                 "點 ❌ 金額錯誤就取消這次登記。") if pending else
+                "請大家幫忙確認金額對不對 👇\n投票僅供參考，管理員晚上會再核對確認。",
+        "size": "sm", "color": "#888888", "wrap": True, "margin": "md"})
+    if pending:
+        body_contents.append({
+            "type": "text",
+            "text": "（目前還沒標售出，等確認才會下架）",
+            "size": "sm", "color": "#888888", "wrap": True})
     bubble = {
         "type": "bubble",
         "body": {"type": "box", "layout": "vertical", "contents": body_contents},
@@ -1180,10 +1265,10 @@ def build_sold_flex_message(event: dict, correction: bool = False):
             "type": "box", "layout": "horizontal", "spacing": "sm",
             "contents": [
                 {"type": "button", "style": "primary", "color": "#06C755",
-                 "action": {"type": "postback", "label": "✅ 正確",
+                 "action": {"type": "postback", "label": "✅ 金額正確",
                             "data": f"sold_vote:{event['event_id']}:yes"}},
                 {"type": "button", "style": "secondary",
-                 "action": {"type": "postback", "label": "❌ 不正確",
+                 "action": {"type": "postback", "label": "❌ 金額錯誤",
                             "data": f"sold_vote:{event['event_id']}:no"}},
             ],
         },
@@ -1284,7 +1369,8 @@ def _format_sold_event_line(event: dict) -> str:
     price_str = f"實售 NT${event['sold_price']:,}"
     if event["original_price"] and event["sold_price"] != event["original_price"]:
         price_str += f"（原定價 NT${event['original_price']:,}）"
-    status_tag = {"待確認": "⏳待確認", "已確認": "✅已確認",
+    status_tag = {"待確認": "⏳待確認", "待群組確認": "⏳待群組確認",
+                  "已確認": "✅已確認",
                   "有問題": "⚠️有問題", "已取消": "已取消"}.get(event["status"], event["status"])
     return (f"{warn}• {event['code']}｜{event['name']}｜{price_str}"
             f"｜正確 {event['yes']}／不正確 {event['no']}｜{status_tag}")
@@ -1333,7 +1419,8 @@ def get_today_sold_confirm_summary() -> str:
 
 def get_pending_sold_summary() -> str:
     """所有未確認（待確認＋有問題）售出事件，⚠️ 不正確排最前。"""
-    events = [e for e in list_sold_events() if e["status"] in ("待確認", "有問題")]
+    events = [e for e in list_sold_events()
+              if e["status"] in ("待確認", "待群組確認", "有問題")]
     if not events:
         return "✅ 目前沒有待確認的售出紀錄喔！"
     events.sort(key=lambda e: (-e["no"], e["sold_at"]))
@@ -1421,8 +1508,18 @@ def lookup_sheet_item(code: str) -> str | None:
     return None
 
 
+def format_price_reply(item: dict) -> str:
+    """查價統一格式：編號＋品名＋售價，已售出加註（標價照片由呼叫端另附）。
+    群組編號查價、群組照片查價、一對一編號查價都用這個格式。"""
+    sold_tag = "（已售出）" if item.get("sold") else ""
+    return (f"編號：{item['code']}{sold_tag}\n"
+            f"品名：{item.get('name') or item['code']}\n"
+            f"定價：{format_item_price(item)}")
+
+
 def lookup_sheet_item_group(code: str) -> str | None:
-    """群組專用極簡查詢：只回傳編號與定價（若已售出則加註）。"""
+    """群組／客人查價：只回傳編號＋品名＋定價（若已售出則加註），
+    不加地點、營業時間或其他資訊；標價照片由呼叫端另附。"""
     ws = get_gspread_worksheet()
     code_upper = code.strip().upper()
     rows = ws.get_all_values()
@@ -1430,13 +1527,15 @@ def lookup_sheet_item_group(code: str) -> str | None:
         if not r or not str(r[0]).strip():
             continue
         if str(r[0]).strip().upper() == code_upper:
-            s_price = re.sub(r"[^\d]", "", r[3]) if len(r) > 3 else ""
-            f_price = re.sub(r"[^\d]", "", r[4]) if len(r) > 4 else ""
+            s_price = _price_to_int(r[3] if len(r) > 3 else "")
+            f_price = _price_to_int(r[4] if len(r) > 4 else "")
             status = r[6].strip() if len(r) > 6 else ""
-            val = int(f_price) if f_price else (int(s_price) if s_price else 0)
-            price_str = f"NT${val:,}" if val > 0 else "尚未定價"
-            sold_tag = "（已售出）" if status == "已售出" else ""
-            return f"編號：{code_upper}{sold_tag}\n定價：{price_str}"
+            return format_price_reply({
+                "code": code_upper,
+                "name": r[1].strip() if len(r) > 1 else "",
+                "price": f_price or s_price,
+                "sold": status == "已售出",
+            })
     return None
 
 
@@ -1561,6 +1660,65 @@ def delete_all_sold_items() -> str:
         f"（試算表紀錄已刪除，雲端相簿資料夾已安全移至垃圾桶）\n\n"
         f"{summary}"
     )
+
+
+def get_inventory_audit_summary() -> str:
+    """「對帳測試／測試庫存」：只讀不改。回覆上架中總數與總金額、
+    今日已售出清單與總金額、有問題的列（已售出但實際售出價空白、
+    上架中但最終定價空白、已售出但售出日期空白），拿去跟現場車數對。"""
+    rows = get_gspread_worksheet().get_all_values()
+    today_str = datetime.now(TZ_TW).strftime("%Y-%m-%d")
+    listed, today_sold, problems = [], [], []
+    other_status: dict[str, int] = {}
+    for r in rows[1:]:
+        if not r or not str(r[0]).strip():
+            continue
+        code = str(r[0]).strip().upper()
+        if code in PHOTO_LOOKUP_EXCLUDED_CODES or code.isdigit():
+            continue
+        name = r[1].strip() if len(r) > 1 else ""
+        final_price = _price_to_int(r[4] if len(r) > 4 else "")
+        suggested_price = _price_to_int(r[3] if len(r) > 3 else "")
+        status = r[6].strip() if len(r) > 6 else ""
+        sold_date = r[8].strip() if len(r) > 8 else ""
+        actual_price = _price_to_int(r[10] if len(r) > 10 else "")
+        price = final_price or suggested_price
+        if status == "上架中":
+            listed.append((code, price))
+            if not final_price:
+                problems.append(f"• {code}｜{name}｜上架中但最終定價空白")
+        elif status == "已售出":
+            if sold_date == today_str:
+                today_sold.append((code, name, actual_price or price))
+            if not actual_price:
+                problems.append(f"• {code}｜{name}｜已售出但實際售出價空白")
+            if not sold_date:
+                problems.append(f"• {code}｜{name}｜已售出但售出日期空白")
+        else:
+            other_status[status or "未填"] = other_status.get(status or "未填", 0) + 1
+    listed_total = sum(p for _, p in listed)
+    today_total = sum(p for _, _, p in today_sold)
+    lines = [
+        f"🧾 對帳測試（{today_str}，只看不改，沒有改任何資料）",
+        f"上架中：{len(listed)} 台｜總金額 NT${listed_total:,}",
+    ]
+    if other_status:
+        lines.append("其他狀態：" + "、".join(
+            f"{k} {v} 台" for k, v in sorted(other_status.items())))
+    lines.append(f"今日已售出：{len(today_sold)} 台｜總金額 NT${today_total:,}")
+    for code, name, price in today_sold[:20]:
+        lines.append(f"• {code}｜{name}｜NT${price:,}")
+    if len(today_sold) > 20:
+        lines.append(f"…還有 {len(today_sold) - 20} 台")
+    if problems:
+        lines.append(f"\n⚠️ 有問題的列（{len(problems)} 筆）：")
+        lines.extend(problems[:20])
+        if len(problems) > 20:
+            lines.append(f"…還有 {len(problems) - 20} 筆")
+    else:
+        lines.append("\n✅ 沒有發現有問題的列。")
+    lines.append("\n拿這個跟現場車數對一對，對不上再跟我說是哪一台喔！")
+    return "\n".join(lines)
 
 
 def get_sheet_summary() -> str:
@@ -1941,6 +2099,22 @@ def handle_text(event: MessageEvent):
     text = event.message.text.strip()
     now = time.time()
 
+    # 測試指令（2026-12-14 潘潘要求）：群組／私訊都能測，不查試算表、不叫 Gemini，
+    # 只回一句話，最能測出機器人有沒有活著／有沒有當機。
+    if text.lower() in {"測試", "test", "ping", "機器人在嗎", "在嗎"}:
+        from datetime import datetime, timezone, timedelta
+        now_tpe = datetime.now(timezone(timedelta(hours=8))).strftime("%m/%d %H:%M")
+        reply_txt = (
+            f"機器人在喔 😊 現在是 {now_tpe}，我正常運作中。\n"
+            "可以打編號查價（例如 A445），或傳腳踏車照片給我查價。"
+        )
+        with ApiClient(configuration) as api_client:
+            MessagingApi(api_client).reply_message(
+                ReplyMessageRequest(reply_token=event.reply_token,
+                                    messages=[TextMessage(text=reply_txt)])
+            )
+        return
+
     if is_group:
         # 綁定售出群組：只有管理員本人在群組打才生效
         if text == "綁定售出群組":
@@ -1958,6 +2132,88 @@ def handle_text(event: MessageEvent):
                 MessagingApi(api_client).reply_message(
                     ReplyMessageRequest(reply_token=event.reply_token,
                                         messages=[TextMessage(text=reply_txt)])
+                )
+            return
+
+        # 對帳測試：群組只有管理員潘潘本人能打（2026-12-15 潘潘確認），
+        # 其他人打了只回拒絕、不給任何庫存數字；只讀不改，拿去跟現場車數對
+        if text in {"對帳測試", "測試庫存", "對帳", "庫存對帳"}:
+            actual_user_id = getattr(event.source, "user_id", None)
+            if not is_admin(actual_user_id):
+                if not get_admin_user_id():
+                    reply_txt = "⛔ 尚未綁定管理員，請管理員先私訊機器人傳「綁定管理員」再來對帳喔！"
+                else:
+                    reply_txt = "⛔ 對帳測試只有管理員本人可以用喔！"
+                with ApiClient(configuration) as api_client:
+                    MessagingApi(api_client).reply_message(
+                        ReplyMessageRequest(reply_token=event.reply_token,
+                                            messages=[TextMessage(text=reply_txt)])
+                    )
+                return
+            with ApiClient(configuration) as api_client:
+                MessagingApi(api_client).reply_message(
+                    ReplyMessageRequest(reply_token=event.reply_token,
+                                        messages=[TextMessage(text=get_inventory_audit_summary())])
+                )
+            return
+
+        # 群組售出：只有管理員潘潘本人打才生效，先跳確認卡、等群組點 ✅ 才標售出
+        sold_cmd = parse_sold_command(text)
+        if sold_cmd:
+            sold_code, sold_price = sold_cmd
+            actual_user_id = getattr(event.source, "user_id", None)
+            group_id = (getattr(event.source, "group_id", None)
+                        or getattr(event.source, "room_id", None) or "")
+            if not is_admin(actual_user_id):
+                if not get_admin_user_id():
+                    reply_txt = "⛔ 尚未綁定管理員，請管理員先私訊機器人傳「綁定管理員」再來標售出喔！"
+                else:
+                    reply_txt = "⛔ 只有管理員可以標售出喔！"
+                with ApiClient(configuration) as api_client:
+                    MessagingApi(api_client).reply_message(
+                        ReplyMessageRequest(reply_token=event.reply_token,
+                                            messages=[TextMessage(text=reply_txt)])
+                    )
+                return
+            snapshot = get_item_snapshot(sold_code)
+            if not snapshot:
+                reply_txt = f"找不到編號 {sold_code}，請確認試算表內是否有這個編號喔！"
+                with ApiClient(configuration) as api_client:
+                    MessagingApi(api_client).reply_message(
+                        ReplyMessageRequest(reply_token=event.reply_token,
+                                            messages=[TextMessage(text=reply_txt)])
+                    )
+                return
+            if snapshot["status"] == "已售出":
+                reply_txt = (f"⚠️ {sold_code}（{snapshot['name']}）已經登記售出了，"
+                             f"沒有重複登記。金額要改打「{sold_code} 售出改 金額」，"
+                             f"登記錯打「取消售出 {sold_code}」。")
+                with ApiClient(configuration) as api_client:
+                    MessagingApi(api_client).reply_message(
+                        ReplyMessageRequest(reply_token=event.reply_token,
+                                            messages=[TextMessage(text=reply_txt)])
+                    )
+                return
+            pending = latest_sold_event_for_code(sold_code)
+            if pending and pending["status"] == "待群組確認":
+                reply_txt = (f"⏳ {sold_code} 已經有一張待確認的售出卡了，"
+                             f"請大家先點 ✅ 金額正確 或 ❌ 金額錯誤，"
+                             f"確認完再重新登記喔！")
+                with ApiClient(configuration) as api_client:
+                    MessagingApi(api_client).reply_message(
+                        ReplyMessageRequest(reply_token=event.reply_token,
+                                            messages=[TextMessage(text=reply_txt)])
+                    )
+                return
+            actual_price = sold_price if sold_price is not None else snapshot["original_price"]
+            event = create_sold_event(
+                sold_code, snapshot["name"], snapshot["original_price"],
+                actual_price, group_id,
+                note="群組售出・等 ✅ 才標售出", status="待群組確認")
+            with ApiClient(configuration) as api_client:
+                MessagingApi(api_client).reply_message(
+                    ReplyMessageRequest(reply_token=event.reply_token,
+                                        messages=[build_sold_flex_message(event)])
                 )
             return
 
@@ -2182,6 +2438,15 @@ def handle_text(event: MessageEvent):
                 )
             return
 
+        # 對帳測試：一對一管理員也能打，只讀不改，拿去跟現場車數對
+        if text in {"對帳測試", "測試庫存", "對帳", "庫存對帳"}:
+            with ApiClient(configuration) as api_client:
+                MessagingApi(api_client).reply_message(
+                    ReplyMessageRequest(reply_token=event.reply_token,
+                                        messages=[TextMessage(text=get_inventory_audit_summary())])
+                )
+            return
+
         # 3. 查詢全部清單
         if text in {"清單", "列表", "統計", "查詢"}:
             summary = get_sheet_summary()
@@ -2322,10 +2587,11 @@ def handle_text(event: MessageEvent):
                 )
             return
 
-        # 6. 單打編號查詢：同時回傳「有標示價格的那張照片」＋「內容與金額」
+        # 6. 單打編號查詢：回傳編號＋品名＋售價＋標價照片（已售出加註），
+        # 跟群組查價同一格式；詳細版 lookup_sheet_item 保留在函式區，未在流程使用
         lookup_code = parse_lookup_command(text)
         if lookup_code:
-            result_txt = lookup_sheet_item(lookup_code)
+            result_txt = lookup_sheet_item_group(lookup_code)
             if not result_txt:
                 result_txt = (
                     f"試算表裡目前找不到編號 {lookup_code} 喔！\n"
@@ -2403,7 +2669,7 @@ def handle_image(event: MessageEvent):
     now = time.time()
 
     if is_group:
-        # 群組照片查價（潘潘已決定開放）：限流防洗版，認不出不回
+        # 群組照片查價（潘潘已決定開放）：限流防洗版，認不出回「無法辨認」
         group_key = (
             getattr(event.source, "group_id", None)
             or getattr(event.source, "room_id", None)
