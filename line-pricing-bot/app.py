@@ -2206,14 +2206,14 @@ def handle_text(event: MessageEvent):
                     )
                 return
             actual_price = sold_price if sold_price is not None else snapshot["original_price"]
-            event = create_sold_event(
+            sold_event = create_sold_event(
                 sold_code, snapshot["name"], snapshot["original_price"],
                 actual_price, group_id,
                 note="群組售出・等 ✅ 才標售出", status="待群組確認")
             with ApiClient(configuration) as api_client:
                 MessagingApi(api_client).reply_message(
                     ReplyMessageRequest(reply_token=event.reply_token,
-                                        messages=[build_sold_flex_message(event)])
+                                        messages=[build_sold_flex_message(sold_event)])
                 )
             return
 
